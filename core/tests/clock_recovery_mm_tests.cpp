@@ -115,6 +115,12 @@ void testAgcSurvivesNonFiniteInput() {
         samples[10] = bad;
         agc.process((int)samples.size(), samples.data(), samples.data());
         expect(std::isfinite(samples.back()), "FastAGC kept a non-finite gain");
+
+        dsp::loop::FastAGC<dsp::complex_t> complexAgc(1.0, 1e6, 0.01);
+        std::vector<dsp::complex_t> iq(1000, dsp::complex_t{ 0.5f, 0.5f });
+        iq[10].im = bad;
+        complexAgc.process((int)iq.size(), iq.data(), iq.data());
+        expect(std::isfinite(iq.back().amplitude()), "complex FastAGC kept a non-finite gain");
     }
 }
 
