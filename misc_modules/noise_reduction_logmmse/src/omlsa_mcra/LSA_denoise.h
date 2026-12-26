@@ -1,25 +1,25 @@
 #pragma once
-#include "base4_fft.h"
 #include "G_calculate.h"
+#include <dsp/buffer/fftw.h>
+#include <vector>
 
-using namespace std;
-
-class LSA_denoise 
+// Two half-overlapped frames at a time: window, spectrum, gain, inverse, window.
+class LSA_denoise
 {
 public:
-	LSA_denoise();
-	~LSA_denoise();
+	// wlen: samples in both frames together, 3/2 of one frame. Throws when it
+	// cannot allocate.
 	short Initialize(short wlen);
-	short Denoise_process(short* data_in, short* data_out, int blockInd);
-	
+	short Denoise_process(const short* data_in, short* data_out, int blockInd);
 
 private:
-	short m_lerr_code = 0;
-	G_calculate Gc;
-	MY_B4_FFT MyN_fft;
-	short m_lwlen;
-	short m_linc13, m_linc23;
-	int* m_ns_hn = nullptr;
-	Complex_num* m_winData = nullptr;
-};
+	struct Spectrum { std::vector<float> re, im; };  // bins 0 to m_frame/2
 
+	G_calculate Gc;
+	int m_hop = 0;
+	int m_frame = 0;
+	std::vector<float> m_window;
+	Spectrum m_first, m_second;
+	dsp::buffer::FFTWBuffer<fftwf_complex> m_time, m_freq;
+	dsp::buffer::FFTWPlan m_forward, m_inverse;
+};

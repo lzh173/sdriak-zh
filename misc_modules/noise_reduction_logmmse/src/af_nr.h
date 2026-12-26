@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <new>
+#include <exception>
 #include <vector>
 #include "omlsa_mcra.h"
 
@@ -61,12 +61,12 @@ namespace dsp {
                 buffer.reserve(buffer.size() + count);
                 buffer.insert(buffer.end(), readBuf, readBuf + count);
             }
-            catch (const std::bad_alloc&) {
+            catch (const std::exception& e) {
                 failed = true;
                 buffer.clear();
                 if (writeBuf != readBuf) { std::copy(readBuf, readBuf+count, writeBuf); }
                 wrote = count;
-                flog::error("Out of memory, disabling Audio NR2");
+                flog::error("Audio NR2 disabled: {0}", e.what());
                 return;
             }
 

@@ -8,7 +8,7 @@ int G_calculate::expintpow_solution(int v_subscript) {
 	int vec = 0;
 	int g = 0;
 
-	vec = ((__int64)v_subscript * 100 ) >>24;  // / 0.0001;
+	vec = ((int64_t)v_subscript * 100 ) >>24;  // / 0.0001;
 	vec = vec < 1 ? 1 : vec;
 
 	g= (m_int_value1[vec - 1]);
@@ -20,7 +20,7 @@ int G_calculate::subexp_solution(int v_subscript) {
 	int vec = 0;
 	int g = 0;
 
-	vec = ((__int64)v_subscript * 100) >> 24;  // / 0.0001;
+	vec = ((int64_t)v_subscript * 100) >> 24;  // / 0.0001;
 	vec = vec < 1 ? 1 : vec;
 	g = (m_expsub_value1[vec - 1]);
 	return g;

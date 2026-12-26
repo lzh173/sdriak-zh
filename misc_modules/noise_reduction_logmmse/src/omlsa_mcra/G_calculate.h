@@ -1,11 +1,13 @@
 #pragma once
-#include "base4_fft.h"
+#include <cstdint>
+#include <vector>
 using namespace std;
 class G_calculate
 {
 public:
 	G_calculate();
- 	short G_calculate_process(Complex_num* m_winData, int blockInd);
+	// Denoises one frame in place: bins 0 to wlen/2 of its spectrum.
+	void G_calculate_process(float* re, float* im, int blockInd);
 	short Initialize(int wlen);
 	~G_calculate();
 private:
@@ -22,9 +24,7 @@ private:
 	int m_lwlen, N_wlen1;
 	int m_cosen_pmax, m_w_global, m_wt_global;
 	int*m_init_S_min = nullptr, *m_init_S = nullptr, *m_init_S_tmp = nullptr;
-	int* m_arr_temp = nullptr;
 	int *m_init_p1 = nullptr;
-	short *m_EN_cos = nullptr, *m_EN_sin = nullptr;
 	int *m_post_SNR = nullptr, *m_E_pr_SNR = nullptr, *m_pr_SNR = nullptr;
 	int *m_v = nullptr, *m_integra = nullptr;
 	int *m_Gh1 = nullptr, *m_G = nullptr;
@@ -34,13 +34,15 @@ private:
 	int* m_cosen_local = nullptr, *m_cosen_global = nullptr;
 	int* m_plocal = nullptr, *m_pglobal = nullptr;
 
-	unsigned int* m_abs_Y = nullptr, *m_M = nullptr;
+	int* m_abs_Y = nullptr;
+	std::vector<double> m_smooth;
 	int* m_lamda_d = nullptr;
 
 	void NoiseEstimation(int blockInd);
 	void SpeechAbsenceEstm();
 	int expintpow_solution(int v_subscript);
 	int subexp_solution(int v_subscript);
+	int probability(int snr, double logMin) const;
 	static int Gvalue_solution(int Gh1_subscript, int pp_subscript);
 };
 

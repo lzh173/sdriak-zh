@@ -1,4 +1,5 @@
 #include <math.h>
+#include <cstring>
 #include "Datablock_Read.h"
 using namespace std;
 

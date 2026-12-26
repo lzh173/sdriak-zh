@@ -9,6 +9,7 @@
 #include<algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 using namespace std;
 
@@ -32,11 +33,7 @@ short G_calculate::Initialize(int wlen) {
 	m_cosen_max_min = log(8) *m_num_mag_pow;
 	m_w_global = 8; m_wt_global = 17;
 
-	m_arr_temp = new int[m_lwlen];
-	if (!m_arr_temp) {
-		return -19;
-	}
-	m_abs_Y = new unsigned int[m_lwlen];
+	m_abs_Y = new int[m_lwlen];
 	if (!m_abs_Y) {
 		return -21;
 	}
@@ -59,10 +56,6 @@ short G_calculate::Initialize(int wlen) {
 	m_G = new int[m_lwlen];
 	if (!m_G) {
 		return -27;
-	}
-	m_M = new unsigned int[m_lwlen];
-	if (!m_M) {
-		return -28;
 	}
 
 	m_cosen_local = new int[m_lwlen];
@@ -113,14 +106,6 @@ short G_calculate::Initialize(int wlen) {
 	if (!m_init_p1) {
 		return -42;
 	}
-	m_EN_cos = new short[m_lwlen];
-	if (!m_EN_cos) {
-		return -43;
-	}
-	m_EN_sin = new short[m_lwlen];
-	if (!m_EN_sin) {
-		return -44;
-	}
 	m_post_SNR = new int[m_lwlen];
 	if (!m_post_SNR) {
 		return -45;
@@ -138,6 +123,8 @@ short G_calculate::Initialize(int wlen) {
 		return -48;
 	}
 	
+	m_smooth.resize(m_linc + 1);
+
 	for (int i = 1; i < (m_wt_global + 1); ++i)  //2^28=268435456 
 		m_h_global[i - 1] = (0.5 - 0.5 * cos(2.0 * M_PI*(i) / (m_wt_global + 1))) * 16384;//2^14=16384
 
@@ -190,14 +177,22 @@ void G_calculate::NoiseEstimation(int blockInd)
 			p = 0;
 
 		m_init_p1[k] = (m_init_p1[k] >> 2) + (p >> 1) + (p >> 2);
-		m_lamda_d[k] = ((__int64)((m_lamda_d[k] >> 1) + (m_lamda_d[k] >> 2) + (m_lamda_d[k] >> 3) + (m_lamda_d[k] >> 4) + (m_abs_Y[k] >> 4))
-			*(m_num_mag_pow - m_init_p1[k]) + (__int64)m_lamda_d[k] * m_init_p1[k]) >> m_amp_para_double;
+		m_lamda_d[k] = ((int64_t)((m_lamda_d[k] >> 1) + (m_lamda_d[k] >> 2) + (m_lamda_d[k] >> 3) + (m_lamda_d[k] >> 4) + (m_abs_Y[k] >> 4))
+			*(m_num_mag_pow - m_init_p1[k]) + (int64_t)m_lamda_d[k] * m_init_p1[k]) >> m_amp_para_double;
 		m_lamda_d[m_lwlen - k] = m_lamda_d[k];
 	}
 }
+// Speech probability of a smoothed SNR, logarithmic between the limits (25)
+int G_calculate::probability(int snr, double logMin) const
+{
+	if (snr <= m_cosen_min) return 0;
+	if (snr >= m_cosen_max) return m_num_mag_pow;
+	return m_num_mag_pow2 * (log(snr) - logMin) / m_cosen_max_min;
+}
+
 void G_calculate::SpeechAbsenceEstm()
 {
-	unsigned long long sum = 0, a = 0;
+	unsigned long long sum = 0;
 	int p_frame, mu, cosen_peak;
 	short old_cosen_frame = 0, cosen_frame = 0;
 
@@ -205,36 +200,32 @@ void G_calculate::SpeechAbsenceEstm()
 		m_cosen[k] = (m_old_cosen[k] >> 1) + (m_old_cosen[k] >> 2) + (m_E_pr_SNR[k] >> 2);
 	}
 
-	for (int k = 0; k <= m_linc; k++) {
-		if (k <= m_w_global - 1) {  // special-case the frame edge bins (head and tail)
-			m_cosen_global[k] = m_cosen[k];
-			if (k == 0)
-				m_cosen_local[k] = m_cosen[k];
-			else
-				m_cosen_local[k] = (m_cosen[k - 1] + (m_cosen[k] << 1) + m_cosen[k + 1]) >> 2;
-		}
-		else {
-			a = 0;
-			for (int j = 0; j < 2 * m_w_global + 1; j++)
-				a = a + ((__int64)m_h_global[j] * m_cosen[k + m_w_global - j]);
-			m_cosen_global[k] = ((a >> m_amp_para_double) / (m_w_global + 1));
-			m_cosen_local[k] = (m_cosen[k - 1] + (m_cosen[k] << 1) + m_cosen[k + 1]) >> 2;
-		}
+	const int n = m_linc + 1;
+	const int half = m_w_global;
+	const int* __restrict cosen = m_cosen;
 
-		if (m_cosen_local[k] <= m_cosen_min)   //% (25)
-			m_plocal[k] = 0;
-		else if (m_cosen_local[k] >= m_cosen_max)
-			m_plocal[k] = m_num_mag_pow; // scaled by the fixed-point factor (nominally 10000x)
-		else
-			m_plocal[k] = m_num_mag_pow2 * (log(m_cosen_local[k]) - log(m_cosen_min)) / m_cosen_max_min;
+	// Local average over three bins
+	m_cosen_local[0] = cosen[0];
+	for (int k = 1; k < n; k++)
+		m_cosen_local[k] = (cosen[k - 1] + (cosen[k] << 1) + cosen[k + 1]) >> 2;
 
-		if (m_cosen_global[k] <= m_cosen_min)   //% (25)
-			m_pglobal[k] = 0;
-		else if (m_cosen_global[k] >= m_cosen_max)
-			m_pglobal[k] = m_num_mag_pow;
-		else
-			m_pglobal[k] = m_num_mag_pow2 * (log(m_cosen_global[k]) - log(m_cosen_min)) / m_cosen_max_min;
-		sum += m_cosen[k];
+	// Global average over a window of 2*half+1 bins; bins at the edge stay as they are.
+	// The outer loop runs over the window, so that the inner one vectorizes.
+	double* __restrict smooth = m_smooth.data();
+	std::fill(smooth, smooth + n, 0.0);
+	for (int j = 0; j < 2 * half + 1; j++) {
+		const double weight = m_h_global[j];
+		const int* __restrict src = cosen + half - j;
+		for (int k = half; k < n; k++) smooth[k] += weight * src[k];
+	}
+	for (int k = 0; k < half; k++) m_cosen_global[k] = cosen[k];
+	for (int k = half; k < n; k++) m_cosen_global[k] = (int)(smooth[k] * (1 / 16384.0)) / (half + 1);
+
+	const double logMin = log(m_cosen_min);
+	for (int k = 0; k < n; k++) {
+		m_plocal[k] = probability(m_cosen_local[k], logMin);
+		m_pglobal[k] = probability(m_cosen_global[k], logMin);
+		sum += cosen[k];
 	}
 
 	cosen_frame = sum >> m_linc_move; //10000
@@ -263,67 +254,96 @@ void G_calculate::SpeechAbsenceEstm()
 	}
 	for (int k = 0; k <= m_linc; k++)
 	{
-		m_q[k] = m_num_mag_pow - ((__int64)m_plocal[k] * m_pglobal[k] * p_frame >> 28);//10000
+		m_q[k] = m_num_mag_pow - ((int64_t)m_plocal[k] * m_pglobal[k] * p_frame >> 28);//10000
 		m_q[k] = min<int>(m_q[k], 0.95*m_num_mag_pow);
 		m_old_cosen[k] = m_cosen[k];
 		if (k > 0) { m_old_cosen[m_lwlen - k] = m_old_cosen[k]; }  // bin 0 has no mirror
 	}
 }
-short G_calculate::G_calculate_process(Complex_num* winData, int blockInd) {  // -49
-	if (winData == NULL)return -49;
+// Short loops without branches or 64-bit integers, so that the compiler can
+// vectorize them. double holds every intermediate product; results that could
+// exceed int are limited before the conversion.
+void G_calculate::G_calculate_process(float* __restrict re, float* __restrict im, int blockInd)
+{
+	constexpr int kOne = 1 << 14;			// 1.0 in Q14
+	constexpr int kSnrMax = 4096 << 14;
+	constexpr double kFromQ14 = 1.0 / kOne;
+	const int n = m_linc + 1;
+	const int snrMin = m_snpramin;
+	const int* __restrict noise = m_lamda_d;
+	const int* __restrict q = m_q;
+	int* __restrict mag = m_abs_Y;
+	int* __restrict post = m_post_SNR;
+	int* __restrict prev = m_pr_SNR;
+	int* __restrict prior = m_E_pr_SNR;
+	int* __restrict v = m_v;
+	int* __restrict integral = m_integra;
+	int* __restrict gh1 = m_Gh1;
+	int* __restrict pp = m_pp;
+	int* __restrict gain = m_G;
 
-	int post_temp, w = 8;
-	for (int i = 0; i <= m_linc + w; i++) {
-		m_abs_Y[i] = sqrt(pow(winData[i].real, 2) + pow(winData[i].imag, 2));  // m_abs_Y is scaled up by 2^6
-		m_EN_cos[i] = ((__int64)winData[i].real << 12) / (1 > m_abs_Y[i] ? 1 : m_abs_Y[i]);
-		m_EN_sin[i] = ((__int64)winData[i].imag << 12) / (1 > m_abs_Y[i] ? 1 : m_abs_Y[i]);
-	}
+	for (int i = 0; i < n; i++) mag[i] = (int)sqrtf(re[i] * re[i] + im[i] * im[i]);
 	NoiseEstimation(blockInd);
-	for (int i = 0; i <= m_linc; i++) {
-		// Limited before the conversion to int, which a strong bin exceeds.
-		m_post_SNR[i] = (int)min<double>(pow((((__int64)m_abs_Y[i] * m_num_mag_pow) / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i])), 2) / m_num_mag_pow, 4096 << 14);
-		post_temp = max<int>(m_post_SNR[i] - m_num_mag_pow, 0);
-		m_E_pr_SNR[i] = min<int>(max<int>((m_pr_SNR[i] >> 1) + (m_pr_SNR[i] >> 2) + (m_pr_SNR[i] >> 3) + (post_temp >> 3), m_snpramin), 4096 << m_amp_para_double);
-		if (i > 0) { m_E_pr_SNR[m_lwlen - i] = m_E_pr_SNR[i]; }  // bin 0 has no mirror         // 0.0001 * (2^24=16777216) =1678  167772
-		m_v[i] = max<__int64>(min<__int64>((__int64)((__int64)m_E_pr_SNR[i] * m_post_SNR[i] << 10) / (m_num_mag_pow + m_E_pr_SNR[i]), 15 << 24), 1678);
-		m_integra[i] = expintpow_solution(m_v[i]);  // return value in Q14, = exp(expint(v)/2)
-		m_Gh1[i] = min<int>((__int64)m_E_pr_SNR[i] * m_integra[i] / (m_num_mag_pow + m_E_pr_SNR[i]), 70 << 14);
+
+	// A posteriori SNR: (magnitude / noise)^2
+	for (int i = 0; i < n; i++) {
+		const double ratio = mag[i] * (double)kOne / (noise[i] > 1 ? noise[i] : 1);
+		const int limited = (int)(ratio < 64.0 * kOne ? ratio : 64.0 * kOne);
+		post[i] = (int)((double)limited * limited * kFromQ14);
 	}
+	// A priori SNR, decision directed: 7/8 of the previous output, 1/8 of this frame
+	for (int i = 0; i < n; i++) {
+		const int excess = post[i] > kOne ? post[i] - kOne : 0;
+		const int e = (prev[i] >> 1) + (prev[i] >> 2) + (prev[i] >> 3) + (excess >> 3);
+		const int limited = e > snrMin ? e : snrMin;
+		prior[i] = limited < kSnrMax ? limited : kSnrMax;
+	}
+	for (int i = 1; i < n; i++) prior[m_lwlen - i] = prior[i];  // bin 0 has no mirror
+	// v = prior * post / (1 + prior) in Q24, within the range of the lookup tables
+	for (int i = 0; i < n; i++) {
+		const double x = (double)prior[i] * post[i] * 1024.0 / (kOne + prior[i]);
+		const double limited = x < (double)(15 << 24) ? x : (double)(15 << 24);
+		v[i] = (int)(limited > 1678.0 ? limited : 1678.0);
+	}
+	for (int i = 0; i < n; i++) integral[i] = expintpow_solution(v[i]);  // exp(expint(v) / 2), Q14
+	for (int i = 0; i < n; i++) {
+		const double x = (double)prior[i] * integral[i] / (kOne + prior[i]);
+		gh1[i] = (int)(x < 70.0 * kOne ? x : 70.0 * kOne);
+	}
+
 	SpeechAbsenceEstm();
-	for (int i = 0; i <= m_linc; i++) {
-		m_integra[i] = subexp_solution(m_v[i]);  // exp(-(double)m_v[i] / (1 << 24))
-		m_arr_temp[i] = m_num_mag_pow + ((__int64)(m_num_mag_pow + m_E_pr_SNR[i]) * m_integra[i] * m_q[i] >> m_amp_para_double) / (m_num_mag_pow - m_q[i]);
-		
-		/*m_arr_temp[i] = (m_num_mag + ((int)((m_num_mag_pow + m_E_pr_SNR[i]) *m_q[i] * exp(-(double)m_v[i] / m_num_mag_pow)) >> 7)
-			/ (m_num_mag_pow - m_q[i]));*/
-		m_pp[i] = min(m_num_mag_pow2 / m_arr_temp[i], 1 << 14);
-		m_G[i] = Gvalue_solution(m_Gh1[i], m_pp[i]); // Gh1^pp * 0.003^(1-pp)<<14
-		//m_G[i] = pow((double)m_Gh1[i] / 16384, (double)m_pp[i] / 16384) * 16384* pow(0.003, (1 - (double)m_pp[i] / 16384));  // (eq. 16), Q14
 
-		m_M[i] = ((__int64)m_G[i] * m_abs_Y[i]) >> m_amp_para_double;  // magnitude
-		winData[i].real = ((__int64)m_M[i] * m_EN_cos[i]) >> 12; 
-		winData[i].imag = ((__int64)m_M[i] * m_EN_sin[i]) >> 12;
-		m_pr_SNR[i] = (int)min<double>(pow((__int64)m_M[i] * m_num_mag / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i]), 2), 4096 << m_amp_para_double);  // 10000
-		if (i > 0) {  // winData[m_lwlen] is bin 0 of the next frame
-			winData[m_lwlen - i].real = winData[i].real;
-			winData[m_lwlen - i].imag = -winData[i].imag;
-		}
+	// Speech presence probability
+	for (int i = 0; i < n; i++) integral[i] = subexp_solution(v[i]);  // exp(-v), Q14
+	for (int i = 0; i < n; i++) {
+		const int inverse = kOne + (int)((double)(kOne + prior[i]) * integral[i] * q[i] / ((double)kOne * (kOne - q[i])));
+		const int p = (int)((double)kOne * kOne / inverse);
+		pp[i] = p < kOne ? p : kOne;
 	}
-	
-	return 0;
-}
+	for (int i = 0; i < n; i++) gain[i] = Gvalue_solution(gh1[i], pp[i]);
 
+	// SNR of the output, for the next frame
+	for (int i = 0; i < n; i++) {
+		const double x = (double)gain[i] * mag[i] * kFromQ14;
+		const int out = (int)(x < 2147483647.0 ? x : 2147483647.0);
+		const double ratio = out * (double)m_num_mag / (noise[i] > 1 ? noise[i] : 1);
+		const int limited = (int)(ratio < 8192.0 ? ratio : 8192.0);  // squared: kSnrMax
+		prev[i] = limited * limited;
+	}
+	for (int i = 0; i < n; i++) {
+		const float g = gain[i] * (float)kFromQ14;
+		re[i] *= g;
+		im[i] *= g;
+	}
+}
 
 G_calculate::~G_calculate()
 {
-	delete[] m_arr_temp;
 	delete[] m_abs_Y;
 	delete[] m_init_S;
 	delete[] m_init_S_min;
 	delete[] m_init_S_tmp;
 	delete[] m_init_p1;
-	delete[] m_EN_cos;
-	delete[] m_EN_sin;
 	delete[] m_post_SNR;
 	delete[] m_pr_SNR;
 	delete[] m_E_pr_SNR;
@@ -334,8 +354,6 @@ G_calculate::~G_calculate()
 	delete[] m_pp;
 
 	delete[] m_G;
-
-	delete[] m_M;
 
 	delete[] m_cosen_local;
 	delete[] m_cosen_global;

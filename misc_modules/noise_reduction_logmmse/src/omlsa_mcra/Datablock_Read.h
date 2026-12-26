@@ -1,6 +1,5 @@
 #pragma once
 #include <memory>
-#include"base4_fft.h"
 #include"LSA_denoise.h"
 // pInBuffer: input staging buffer, allocated by the caller; sized for the largest single read
 // pOutBuffer: output staging buffer, allocated by the caller; sized as pInBuffer plus one frame (frame max 4096)
@@ -11,7 +10,7 @@ public:
 	short Data_procese(short* pInBuffer, short* pOutBuffer,int read_length, int& out_length);
 
     short m_derr_code;  // error code return value
-	// error code ranges: -1..-14 base4_fft, -15..-18 LSA_denoise,
+	// error code ranges: -17..-18 LSA_denoise,
 	// -19..-49 G_calculate, -50..-58 Datablock_Read
 	int m_maxdata;
 	short m_inc, m_wlen, m_inc_move;
