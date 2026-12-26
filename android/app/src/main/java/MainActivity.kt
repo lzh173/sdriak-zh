@@ -414,7 +414,14 @@ class MainActivity : NativeActivity() {
             return
         }
         val permissionIntent = usbPermissionIntent ?: return
-        manager.requestPermission(device, permissionIntent)
+        // The device may be gone by now: unplugged while the broadcast was
+        // queued, or named by an old attach intent of a recreated activity.
+        try {
+            manager.requestPermission(device, permissionIntent)
+        }
+        catch (e: IllegalArgumentException) {
+            Log.w(TAG, "USB device ${device.deviceName} is gone, permission not requested", e)
+        }
     }
 
     private fun requestUsbPermissionsForConnectedDevices() {

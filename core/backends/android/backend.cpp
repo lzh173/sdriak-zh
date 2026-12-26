@@ -54,7 +54,9 @@ namespace backend {
     std::atomic<bool> backInvokedPending{false};  // Back via OnBackInvokedCallback (set on UI thread via JNI)
     std::atomic<int> usbHotplugGeneration{0};
     std::atomic<int> audioRoutingGeneration{0};
-    bool exited = false;
+    // Set while waitForWindow() pumps the looper. Whoever waits also creates the
+    // EGL and ImGui contexts, so APP_CMD_INIT_WINDOW must not.
+    static bool waitingForWindow = false;
     static bool wasPlayingBeforeSuspend = false;
     static bool restartOnResume = true;
     static common::ScaleState scaleState;
@@ -145,11 +147,12 @@ namespace backend {
         common::setUserScaleFactor(scaleState, newFactor);
     }
 
-    void doPartialInit() {
+    // Fails when the activity is destroyed before it gets a window.
+    bool doPartialInit() {
         std::string root = (std::string)core::args["root"];
         std::string resDir = root + "/res";
         float oldScale = style::uiScale;
-        backend::init(resDir);
+        if (backend::init(resDir) < 0) { return false; }
         common::setScaleFromConfig(scaleState, getContentScale());
         style::loadFonts(resDir); // TODO: Don't hardcode, use config
         icons::load(resDir);
@@ -158,6 +161,7 @@ namespace backend {
             gui::mainWindow.onContentScaleChanged(oldScale);
         }
         gui::mainWindow.setFirstMenuRender();
+        return true;
     }
 
     static void handleImGuiAppFocusChange(bool focused) {
@@ -213,11 +217,9 @@ namespace backend {
             break;
         case APP_CMD_INIT_WINDOW:
             flog::warn("APP_CMD_INIT_WINDOW");
-            if (pauseRendering && !exited) {
-                doPartialInit();
-                pauseRendering = false;
+            if (pauseRendering && !waitingForWindow) {
+                pauseRendering = !doPartialInit();
             }
-            exited = false;
             resumeSleepTimer();
             break;
         case APP_CMD_TERM_WINDOW:
@@ -225,7 +227,8 @@ namespace backend {
             handleImGuiAppFocusChange(false);
             suspendSleepTimer();
             pauseRendering = true;
-            backend::end();
+            // A window can also go away before init() has used it.
+            if (ImGui::GetCurrentContext()) { backend::end(); }
             break;
         case APP_CMD_GAINED_FOCUS:
             flog::warn("APP_CMD_GAINED_FOCUS");
@@ -699,32 +702,37 @@ namespace backend {
             sleepResetMotionPending = true;
         }
 
+        // The input queue outlives the window: the system cancels a gesture in
+        // progress after APP_CMD_TERM_WINDOW has destroyed the ImGui context.
+        if (!ImGui::GetCurrentContext()) {
+            resetInputRecognizers();
+            return 0;
+        }
+
         if (touchScrollRecognizer.handle(inputEvent)) return 1;
         if (gestureRecognizer.handle(inputEvent)) return 1;
         return ImGui_ImplAndroid_HandleInputEvent(inputEvent);
     }
 
-    int aquireWindow() {
-        while (!app->window) {
-            flog::warn("Waiting on the shitty window thing"); std::this_thread::sleep_for(std::chrono::milliseconds(30));
-            int out_events;
-            struct android_poll_source* out_data;
-
-            while (true) {
-                int poll_result = ALooper_pollOnce(0, NULL, &out_events, (void**)&out_data);
-                if (poll_result == ALOOPER_POLL_TIMEOUT || poll_result == ALOOPER_POLL_WAKE || poll_result == ALOOPER_POLL_ERROR) {
-                    break;
-                }
-
-                // Process one event
-                if (out_data != NULL) { out_data->process(app, out_data); }
-
-                // Exit the app by returning from within the infinite loop
-                if (app->destroyRequested != 0) {
-                    return -1;
-                }
+    // Processes events until the activity has a window. Fails when the activity
+    // is destroyed first, e.g. by a rotation or by leaving the app right away.
+    static bool waitForWindow() {
+        constexpr int kPollMs = 30;
+        waitingForWindow = true;
+        while (!app->window && !app->destroyRequested) {
+            int events;
+            struct android_poll_source* source = nullptr;
+            if (ALooper_pollOnce(kPollMs, nullptr, &events, (void**)&source) >= 0 && source) {
+                source->process(app, source);
             }
         }
+        waitingForWindow = false;
+        if (app->destroyRequested) { flog::warn("Activity destroyed while waiting for its window"); }
+        return !app->destroyRequested;
+    }
+
+    int aquireWindow() {
+        if (!waitForWindow()) { return -1; }
         ANativeWindow_acquire(app->window);
         return 0;
     }
@@ -734,7 +742,7 @@ namespace backend {
         float userScaleFactor = common::configUserScaleFactor();
 
         // Get window
-        aquireWindow();
+        if (aquireWindow() < 0) { return -1; }
 
         // EGL Init
         {
@@ -854,7 +862,6 @@ namespace backend {
                 // Exit the app by returning from within the infinite loop
                 if (app->destroyRequested != 0) {
                     flog::warn("ASKED TO EXIT");
-                    exited = true;
 
                     saveLifecycleState("application exit");
 
@@ -1257,14 +1264,20 @@ namespace backend {
 extern "C" {
     void android_main(struct android_app* app) {
         // Save app instance
+        backend::app = app;
+
+        // Get a window before the first start-up, with no handlers installed:
+        // nothing is loaded that they could save, stop or draw. If the activity
+        // is destroyed first, the next android_main() is still a first run.
+        if (!backend::initialized && !backend::waitForWindow()) { return; }
+
         app->onAppCmd = backend::handleAppCmd;
         app->onInputEvent = backend::handleInputEvent;
-        backend::app = app;
 
         // Check if this is the first time we run or not
         if (backend::initialized) {
             flog::warn("android_main called again");
-            backend::doPartialInit();
+            if (!backend::doPartialInit()) { return; }
             backend::pauseRendering = false;
             gui::uiDispatcher().open();
             backend::renderLoop();
