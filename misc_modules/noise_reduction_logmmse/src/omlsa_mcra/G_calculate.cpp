@@ -9,51 +9,8 @@
 #include<algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
-#include <vector>
 
 using namespace std;
-
-namespace {
-constexpr int kGainQ14 = 16384;
-constexpr int kPpBins = 100;
-constexpr int kGh1Bins = 7000;
-constexpr int kExpectedGValueEntries = kPpBins * kGh1Bins;
-constexpr double kGainMin = 0.003;
-
-std::vector<int> build_g_value_table()
-{
-	static_assert(sizeof(int) == sizeof(std::int32_t), "OMLSA gain table requires 32-bit int storage");
-
-	std::vector<int> table(kExpectedGValueEntries);
-	for (int gh1_bin = 0; gh1_bin < kGh1Bins; ++gh1_bin) {
-		const double gh1 = static_cast<double>(gh1_bin + 1) / 100.0;
-		const double step = std::exp(0.01 * std::log(gh1 / kGainMin));
-
-		// Keep the recurrence in double precision. Float produced tens of
-		// thousands of Q14 rounding mismatches across the full table, while
-		// double remained bit-identical to the direct exp/log formula.
-		double gain = kGainMin;
-		for (int pp_bin = 0; pp_bin < kPpBins; ++pp_bin) {
-			gain *= step;
-			const double scaled_gain = std::round(kGainQ14 * gain);
-			const int index = pp_bin * kGh1Bins + gh1_bin;
-			table[index] = static_cast<int>(std::clamp(
-				scaled_gain,
-				0.0,
-				static_cast<double>(std::numeric_limits<int>::max())));
-		}
-	}
-	return table;
-}
-
-// Independent of the sample rate, so all instances share it.
-const std::vector<int>& g_value_table()
-{
-	static const std::vector<int> table = build_g_value_table();
-	return table;
-}
-}
 
 G_calculate::G_calculate()
 {
@@ -190,7 +147,6 @@ short G_calculate::Initialize(int wlen) {
 	memset(m_old_cosen, 0, sizeof(int)*m_lwlen);
 	memset(m_cosen, 0, sizeof(int)*m_lwlen);
 
-	m_G_value = g_value_table().data();
 	return 0;
 }
 

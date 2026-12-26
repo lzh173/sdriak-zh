@@ -16,11 +16,13 @@ namespace dsp {
     // OMLSA-MCRA speech denoiser ("Audio NR2"), inserted into the radio's
     // stereo AF chain. Processes the left channel in fixed-point blocks and
     // outputs mono (L copied to R). Passthrough while `allowed` is off, while
-    // accumulating less than one OMLSA block, or after a fatal init failure.
+    // accumulating less than one OMLSA block, or after a fatal failure.
     struct AFNR_OMLSA_MCRA : public Processor<stereo_t, stereo_t> {
         bool failed = false;
         dsp::omlsa_mcra omlsa_mcra;
         std::vector<stereo_t> buffer;
+        std::vector<short> processIn;
+        std::vector<short> processOut;
         bool allowed = false;
 
         // Audio rate of the AF chain this block sits in. Written by the UI
@@ -46,23 +48,27 @@ namespace dsp {
                 return;
             }
 
-            int rate = targetSampleRate.load(std::memory_order_relaxed);
-            if (rate != appliedSampleRate) {
-                buffer.clear();
-                try {
+            // Everything that allocates. An exception must not leave the worker.
+            try {
+                const int rate = targetSampleRate.load(std::memory_order_relaxed);
+                if (rate != appliedSampleRate) {
+                    buffer.clear();
                     omlsa_mcra.setSampleRate(rate);
+                    processIn.assign(omlsa_mcra.blockSize(), 0);
+                    processOut.assign(3 * omlsa_mcra.blockSize(), 0);
+                    appliedSampleRate = rate;
                 }
-                catch (const std::bad_alloc&) {
-                    flog::error("Out of memory, disabling Audio NR2");
-                    failed = true;
-                    if (writeBuf != readBuf) { std::copy(readBuf, readBuf+count, writeBuf); }
-                    wrote = count;
-                    return;
-                }
-                appliedSampleRate = rate;
+                buffer.reserve(buffer.size() + count);
+                buffer.insert(buffer.end(), readBuf, readBuf + count);
             }
-            buffer.reserve(buffer.size() + count);
-            buffer.insert(buffer.end(), readBuf, readBuf + count);
+            catch (const std::bad_alloc&) {
+                failed = true;
+                buffer.clear();
+                if (writeBuf != readBuf) { std::copy(readBuf, readBuf+count, writeBuf); }
+                wrote = count;
+                flog::error("Out of memory, disabling Audio NR2");
+                return;
+            }
 
             // Process every whole block buffered. Processing one block per
             // call let the backlog, and with it the latency, grow without
@@ -70,8 +76,6 @@ namespace dsp {
             // outputs at most 3 x blockSize samples; a block whose worst case
             // would not fit the output waits for the next call.
             const int blockSize = omlsa_mcra.blockSize();
-            std::vector<short> processIn(blockSize, 0);
-            std::vector<short> processOut(3 * blockSize, 0);
             size_t consumed = 0;
             wrote = 0;
             while (buffer.size() - consumed >= (size_t)blockSize && wrote + 3 * blockSize <= capacity) {
@@ -94,11 +98,9 @@ namespace dsp {
                     scaled = newScaled;
                 }
                 int blockWrote = 0;
-                if (!omlsa_mcra.process((short*)processIn.data(), blockSize, (short*)processOut.data(), blockWrote)) {
-                    // Init/alloc failure while preparing the in-memory OM-LSA gain
-                    // table - not transient, so disable permanently instead of
-                    // re-initializing and failing on every block. Pass the
-                    // unprocessed rest through.
+                if (!omlsa_mcra.process(processIn.data(), blockSize, processOut.data(), blockWrote)) {
+                    // Not transient, so disable permanently instead of failing on
+                    // every block. Pass the unprocessed rest through.
                     flog::error("OMLSA processing failed, disabling Audio NR2");
                     failed = true;
                     const int rest = (int)(std::min)(buffer.size() - consumed, (size_t)(capacity - wrote));

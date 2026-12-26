@@ -35,13 +35,12 @@ private:
 	int* m_plocal = nullptr, *m_pglobal = nullptr;
 
 	unsigned int* m_abs_Y = nullptr, *m_M = nullptr;
-	const int* m_G_value = nullptr;  // shared by all instances
 	int* m_lamda_d = nullptr;
 
 	void NoiseEstimation(int blockInd);
 	void SpeechAbsenceEstm();
 	int expintpow_solution(int v_subscript);
 	int subexp_solution(int v_subscript);
-	int Gvalue_solution(int Gh1_subscript, int pp_subscript);
+	static int Gvalue_solution(int Gh1_subscript, int pp_subscript);
 };
 
