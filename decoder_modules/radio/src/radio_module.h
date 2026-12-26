@@ -621,7 +621,9 @@ private:
         // Configure deemphasis sample rate
         deemp.setSamplerate(audioSampleRate);
 
-        afChain.start();
+        // The sink reports rate changes to disabled instances too. Their chain
+        // starts in enable(); the destructor stops it only for enabled ones.
+        if (enabled) { afChain.start(); }
     }
 
     void setHighPass(bool enabled) {
