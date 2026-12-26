@@ -303,7 +303,7 @@ void G_calculate::SpeechAbsenceEstm()
 		m_q[k] = m_num_mag_pow - ((__int64)m_plocal[k] * m_pglobal[k] * p_frame >> 28);//10000
 		m_q[k] = min<int>(m_q[k], 0.95*m_num_mag_pow);
 		m_old_cosen[k] = m_cosen[k];
-		m_old_cosen[m_lwlen - k] = m_old_cosen[k];
+		if (k > 0) { m_old_cosen[m_lwlen - k] = m_old_cosen[k]; }  // bin 0 has no mirror
 	}
 }
 short G_calculate::G_calculate_process(Complex_num* winData, int blockInd) {  // -49
@@ -320,7 +320,7 @@ short G_calculate::G_calculate_process(Complex_num* winData, int blockInd) {  //
 		m_post_SNR[i] = min<int>((__int64)pow((((__int64)m_abs_Y[i] * m_num_mag_pow) / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i])), 2) >> m_amp_para_double, 4096 << 14);
 		post_temp = max<int>(m_post_SNR[i] - m_num_mag_pow, 0);
 		m_E_pr_SNR[i] = min<int>(max<int>((m_pr_SNR[i] >> 1) + (m_pr_SNR[i] >> 2) + (m_pr_SNR[i] >> 3) + (post_temp >> 3), m_snpramin), 4096 << m_amp_para_double);
-		m_E_pr_SNR[m_lwlen - i] = m_E_pr_SNR[i];                                                // 0.0001 * (2^24=16777216) =1678  167772 
+		if (i > 0) { m_E_pr_SNR[m_lwlen - i] = m_E_pr_SNR[i]; }  // bin 0 has no mirror         // 0.0001 * (2^24=16777216) =1678  167772
 		m_v[i] = max<__int64>(min<__int64>((__int64)((__int64)m_E_pr_SNR[i] * m_post_SNR[i] << 10) / (m_num_mag_pow + m_E_pr_SNR[i]), 15 << 24), 1678);
 		m_integra[i] = expintpow_solution(m_v[i]);  // return value in Q14, = exp(expint(v)/2)
 		m_Gh1[i] = min<int>((__int64)m_E_pr_SNR[i] * m_integra[i] / (m_num_mag_pow + m_E_pr_SNR[i]), 70 << 14);
@@ -340,8 +340,10 @@ short G_calculate::G_calculate_process(Complex_num* winData, int blockInd) {  //
 		winData[i].real = ((__int64)m_M[i] * m_EN_cos[i]) >> 12; 
 		winData[i].imag = ((__int64)m_M[i] * m_EN_sin[i]) >> 12;
 		m_pr_SNR[i] = min<int>(pow((__int64)m_M[i] * m_num_mag / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i]), 2), 4096 << m_amp_para_double);  // 10000
-		winData[m_lwlen - i].real = winData[i].real;
-		winData[m_lwlen - i].imag = -winData[i].imag;
+		if (i > 0) {  // winData[m_lwlen] is bin 0 of the next frame
+			winData[m_lwlen - i].real = winData[i].real;
+			winData[m_lwlen - i].imag = -winData[i].imag;
+		}
 	}
 	
 	return 0;
@@ -350,107 +352,33 @@ short G_calculate::G_calculate_process(Complex_num* winData, int blockInd) {  //
 
 G_calculate::~G_calculate()
 {
-	if (!m_arr_temp) {
-		delete[] m_arr_temp;
-		m_arr_temp = NULL;
-	}
-	if (!m_abs_Y) {
-		delete[] m_abs_Y;
-		m_abs_Y = NULL;
-	}
-	if (!m_init_S) {
-		delete[] m_init_S;
-		m_init_S = NULL;
-	}
-	if (!m_init_S_min) {
-		delete[] m_init_S_min;
-		m_init_S_min = NULL;
-	}
-	if (!m_init_S_tmp) {
-		delete[] m_init_S_tmp;
-		m_init_S_tmp = NULL;
-	}
-	if (!m_init_p1) {
-		delete[] m_init_p1;
-		m_init_p1 = NULL;
-	}
-	if (!m_EN_cos) {
-		delete[] m_EN_cos;
-		m_EN_cos = NULL;
-	}
-	if (!m_EN_sin) {
-		delete[] m_EN_sin;
-		m_EN_sin = NULL;
-	}
-	if (!m_post_SNR) {
-		delete[] m_post_SNR;
-		m_post_SNR = NULL;
-	}
-	if (!m_pr_SNR) {
-		delete[] m_pr_SNR;
-		m_pr_SNR = NULL;
-	}
-	if (!m_E_pr_SNR) {
-		delete[] m_E_pr_SNR;
-		m_E_pr_SNR = NULL;
-	}
-	if (!m_v) {
-		delete[] m_v;
-		m_v = NULL;
-	}
-	if (!m_Gh1) {
-		delete[] m_Gh1;
-		m_Gh1 = NULL;
-	}
-	if (!m_q) {
-		delete[] m_q;
-		m_q = NULL;
-	}
-	if (!m_pp) {
-		delete[] m_pp;
-		m_pp = NULL;
-	}
+	delete[] m_arr_temp;
+	delete[] m_abs_Y;
+	delete[] m_init_S;
+	delete[] m_init_S_min;
+	delete[] m_init_S_tmp;
+	delete[] m_init_p1;
+	delete[] m_EN_cos;
+	delete[] m_EN_sin;
+	delete[] m_post_SNR;
+	delete[] m_pr_SNR;
+	delete[] m_E_pr_SNR;
+	delete[] m_v;
+	delete[] m_integra;
+	delete[] m_Gh1;
+	delete[] m_q;
+	delete[] m_pp;
 
-	if (!m_G) {
-		delete[] m_G;
-		m_G = NULL;
-	}
+	delete[] m_G;
 
-	if (!m_M) {
-		delete[] m_M;
-		m_M = NULL;
-	}
+	delete[] m_M;
 
-	if (!m_cosen_local) {
-		delete[] m_cosen_local;
-		m_cosen_local = NULL;
-	}
-	if (!m_cosen_global) {
-		delete[] m_cosen_global;
-		m_cosen_global = NULL;
-	}
-	if (!m_plocal) {
-		delete[] m_plocal;
-		m_plocal = NULL;
-	}
-	if (!m_pglobal) {
-		delete[] m_pglobal;
-		m_pglobal = NULL;
-	}
-	if (!m_h_global) {
-		delete[] m_h_global;
-		m_h_global = NULL;
-	}
-	if (!m_cosen) {
-		delete[] m_cosen;
-		m_cosen = NULL;
-	}
-	if (!m_old_cosen) {
-		delete[] m_old_cosen;
-		m_old_cosen = NULL;
-	}
-	if (!m_lamda_d) {
-		delete[] m_lamda_d;
-		m_lamda_d = NULL;
-	}
+	delete[] m_cosen_local;
+	delete[] m_cosen_global;
+	delete[] m_plocal;
+	delete[] m_pglobal;
+	delete[] m_h_global;
+	delete[] m_cosen;
+	delete[] m_old_cosen;
+	delete[] m_lamda_d;
 }

@@ -14,15 +14,16 @@ public:
 	// error code ranges: -1..-14 base4_fft, -15..-18 LSA_denoise,
 	// -19..-49 G_calculate, -50..-58 Datablock_Read
 	int m_maxdata;
-	short m_inc, m_wlen,m_blockInd,m_inc_move;
+	short m_inc, m_wlen, m_inc_move;
+	int m_blockInd;  // running frame index; a short would wrap within minutes
 	short m_wlen15;
 	int m_sample_rate,m_data_rest_length ;
-	short* m_data_in;
-	short* m_data_storage;
-	int* m_process_storage;
-	short* m_data_resize;
-	short* m_DoubDataBuffer;
-	short* m_data_out;
+	short* m_data_in = nullptr;
+	short* m_data_storage = nullptr;
+	int* m_process_storage = nullptr;
+	short* m_data_resize = nullptr;
+	short* m_DoubDataBuffer = nullptr;
+	short* m_data_out = nullptr;
 	LSA_denoise LSA;
 	short Initial(int MaxDataLen);
 
