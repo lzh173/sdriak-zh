@@ -29,6 +29,8 @@ namespace dsp {
                     }
                 }
 
+                // The per-bin arrays are in the split order of HalfPaddedFFT,
+                // except for noise_mu2, which is in the order of frequency.
                 std::deque<FloatArray> noise_history;      // chunks of nFFT*float
                 std::deque<FloatArray> dev_history;
                 FloatArray sums;      // sliding sum of last N noise_history
@@ -36,6 +38,7 @@ namespace dsp {
 
                 FloatArray noise_mu2;
                 FloatArray Xk_prev;   // empty until logmmse_sample() has run
+                bool have_prev = false;   // Xk_prev holds a frame without zeros
                 ComplexArray x_old;
 
                 int Slen;
@@ -44,8 +47,7 @@ namespace dsp {
                 int len2;
                 FloatArray win;
                 int nFFT;
-                std::unique_ptr<ZeroPaddedFFTW> forwardPlan;
-                std::unique_ptr<ZeroPaddedFFTW> reversePlan;
+                std::unique_ptr<HalfPaddedFFT> fft;
                 float aa = 0.98;
                 float ksi_min;
                 // Written by the TX-state handler on another thread, read on
@@ -61,11 +63,12 @@ namespace dsp {
                     backgroundNoiseCalculator.reset();
                 }
 
-                // Work buffers of logmmse_all()
+                // Work buffers
                 FloatArray sig;
                 FloatArray inv_noise;
-                FloatArray work;
-                FloatArray gain;
+                FloatArray noise_avg;
+                FloatArray dev_square;
+                FloatArray noise_next;
 
                 // Adopts the buffer of the frame. Once the history is full,
                 // `noise` gets the buffer that dropped out, for the next frame.
@@ -115,33 +118,34 @@ namespace dsp {
                 void update_noise_mu2() {
                     auto nframes = noise_history.size();
                     if (nframes > 100 && !hold) {
-                        auto noise_mu2_copy = noise_mu2;
+                        noise_avg.resize(nFFT);
+                        dev_square.resize(nFFT);
+                        noise_next.resize(nFFT);
+                        volk_32f_x2_interleave_32fc((lv_32fc_t*)noise_avg.data(), sums.data(), sums.data() + Slen, Slen);
+                        volk_32f_x2_interleave_32fc((lv_32fc_t*)dev_square.data(), devs.data(), devs.data() + Slen, Slen);
 
-                        auto noiseAvg = mul(sums, 1 / (float)nframes);
+                        const float scale = 1 / (float)nframes;
+                        volk_32f_s32f_multiply_32f(dev_square.data(), dev_square.data(), scale, nFFT);
+                        volk_32f_x2_multiply_32f(dev_square.data(), dev_square.data(), dev_square.data(), nFFT);
+                        // after fft, rightmost and leftmost sides of real frequencies range are at the center of the resulting table.
+                        // We exclude middle of the table from lookup
+                        const int excluded = nFFT * 15 / 100;
+                        std::fill(dev_square.begin() + nFFT / 2 - excluded + 1, dev_square.begin() + nFFT / 2 + excluded,
+                                  BackgroundNoiseCalculator::ERASED_SAMPLE);
 
-                        auto hi = mul(devs, 1 / (float)nframes);
-                        auto devSquare = muleach(hi, hi);
-                        auto devSquareD = devSquare.data();
-                        for (int z = 0; z < nFFT; z++) {
-                            if (abs(z - nFFT/2) < nFFT * 15 / 100) {
-                                // after fft, rightmost and leftmost sides of real frequencies range are at the center of the resulting table.
-                                // We exclude middle of the table from lookup
-                                devSquareD[z] = BackgroundNoiseCalculator::ERASED_SAMPLE;
-                            }
+                        const float acceptible_stdev = backgroundNoiseCalculator.addFrame(dev_square);
+                        const float* __restrict dev = dev_square.data();
+                        const float* __restrict avg = noise_avg.data();
+                        float* __restrict next = noise_next.data();
+                        NR_VECTORIZE
+                        for (int q = 0; q < nFFT; q++) {
+                            const float mean = avg[q] * scale;
+                            const float power = mean * mean;
+                            next[q] = (dev[q] < acceptible_stdev) ? power : 0.0f;
                         }
-                        memset(noise_mu2.data(), 0, nFFT*sizeof(float));
-                        float detectedNoise = backgroundNoiseCalculator.addFrame(devSquare);
-                        auto acceptible_stdev = detectedNoise;
-                        auto nmu2 = noise_mu2.data();
-                        auto navg =  noiseAvg.data();
-                        for(int q=0; q < nFFT; q++) {
-                            if (devSquareD[q] < acceptible_stdev) {
-                                nmu2[q] = navg[q] * navg[q];
-                            }
-                        }
 
-                        if (!linearInterpolateHoles(nmu2, nFFT)) {
-                            noise_mu2 = std::move(noise_mu2_copy);
+                        if (linearInterpolateHoles(next, nFFT)) {
+                            std::swap(noise_mu2, noise_next);
                         }
                     }
                 }
@@ -158,23 +162,26 @@ namespace dsp {
                 params->win = nphanning(params->Slen);
                 params->win = div(mul(params->win, params->len2), npsum(params->win));
                 params->nFFT = 2 * params->Slen;
-                params->forwardPlan = std::make_unique<ZeroPaddedFFTW>(false, params->nFFT);
-                params->reversePlan = std::make_unique<ZeroPaddedFFTW>(true, params->nFFT);
+                params->fft = std::make_unique<HalfPaddedFFT>(params->win);
                 params->sums = npzeros(params->nFFT);
                 params->devs = npzeros(params->nFFT);
 
                 flog::debug("logmmse: sampling noise, srate={}, Slen={}, nFFT={}", Srate, params->Slen, params->nFFT);
                 auto noise_mean = npzeros(params->nFFT);
                 for (int j = 0; j < params->Slen * noise_frames; j += params->Slen) {
-                    params->forwardPlan->npfftfft(muleach(params->win, nparange(x, j, j + params->Slen)));
-                    auto noise = npabsolute(params->forwardPlan->getOutput());
+                    params->fft->forward(x.data() + j);
+                    FloatArray noise(params->nFFT);
+                    volk_32fc_magnitude_32f(noise.data(), (const lv_32fc_t*)params->fft->spectrum(), params->nFFT);
                     noise_mean = addeach(noise_mean, noise);
                     params->add_noise_history(noise);
                 }
-                params->noise_mu2 = div(noise_mean, noise_frames);
+                params->noise_mu2.resize(params->nFFT);
+                volk_32f_x2_interleave_32fc((lv_32fc_t*)params->noise_mu2.data(), noise_mean.data(), noise_mean.data() + params->Slen, params->Slen);
+                params->noise_mu2 = div(params->noise_mu2, noise_frames);
                 params->noise_mu2 = npmavg(params->noise_mu2, 120);
                 params->noise_mu2 = muleach(params->noise_mu2, params->noise_mu2);
                 params->Xk_prev = npzeros(params->nFFT);
+                params->have_prev = false;
                 params->x_old = npzeros_c(params->len1);
                 params->ksi_min = ::pow(10, -25.0 / 10.0);
             }
@@ -191,51 +198,59 @@ namespace dsp {
                 const int nFFT = params->nFFT;
                 const int Slen = params->Slen;
                 const int len1 = params->len1;
+                HalfPaddedFFT& fft = *params->fft;
                 params->inv_noise.resize(nFFT);
-                params->work.resize(nFFT);
-                params->gain.resize(nFFT);
+                float* invNoise = params->inv_noise.data();
+                volk_32fc_deinterleave_32f_x2(invNoise, invNoise + Slen, (const lv_32fc_t*)params->noise_mu2.data(), Slen);
+                NR_VECTORIZE
                 for (int z = 0; z < nFFT; z++) {
                     // Digital silence has no noise power at all.
-                    params->inv_noise[z] = 1.0f / std::max(params->noise_mu2[z], 1e-30f);
+                    const float power = invNoise[z];
+                    invNoise[z] = 1.0f / ((power > 1e-30f) ? power : 1e-30f);
                 }
                 ComplexArray xfinal(Nframes * params->len2);
                 for (int k = 0; k < Nframes * params->len2; k += params->len2) {
-                    lv_32fc_t* in = (lv_32fc_t*)params->forwardPlan->input();
-                    volk_32fc_32f_multiply_32fc(in, (const lv_32fc_t*)x.data() + k, params->win.data(), Slen);
-                    std::fill(in + Slen, in + nFFT, lv_32fc_t(0, 0));
-                    params->forwardPlan->execute();
-                    const lv_32fc_t* spec = (const lv_32fc_t*)params->forwardPlan->getOutput().data();
+                    fft.forward(x.data() + k);
 
-                    FloatArray& sig = params->sig;
-                    sig.resize(nFFT);
-                    volk_32fc_magnitude_32f(sig.data(), spec, nFFT);
-                    if (!npall(sig)) {
-                        for (int z = 1; z < nFFT; z++) {
-                            if (sig[z] == 0) {
-                                sig[z] = sig[z - 1];      // for some reason fft returns 0 instead if small value
+                    params->sig.resize(nFFT);
+                    float* sig = params->sig.data();
+                    const lv_32fc_t* spec = (const lv_32fc_t*)fft.spectrum();
+                    lv_32fc_t* product = (lv_32fc_t*)fft.product();
+                    const bool first = !params->have_prev;
+                    bool zeros = false;
+                    // In blocks, so that the steps find their data in the L1 cache.
+                    static constexpr int BLOCK = 1024;
+                    float gain[BLOCK];
+                    for (int start = 0; start < nFFT; start += BLOCK) {
+                        const int n = std::min(BLOCK, nFFT - start);
+                        volk_32fc_magnitude_32f(sig + start, spec + start, n);
+                        if (!npall(sig + start, n)) {
+                            for (int z = std::max(start, 1); z < start + n; z++) {
+                                if (sig[z] == 0) {
+                                    sig[z] = sig[z - 1];      // for some reason fft returns 0 instead if small value
+                                }
                             }
                         }
+                        float* prev = params->Xk_prev.data() + start;
+                        ::dsp::math::logmmseGain(n, sig + start, invNoise + start, prev, params->aa, params->ksi_min, first, gain);
+                        zeros |= !npall(prev, n);
+                        volk_32fc_32f_multiply_32fc(product + start, spec + start, gain, n);
                     }
+                    params->have_prev = !zeros;
+                    params->add_noise_history(params->sig);
+                    fft.inverse();
 
-                    const bool first = !npall(params->Xk_prev);
-                    ::dsp::math::logmmseGain(nFFT, sig.data(), params->inv_noise.data(), params->Xk_prev.data(),
-                                             params->aa, params->ksi_min, first, params->work.data(), params->gain.data());
-
-                    params->add_noise_history(sig);
-                    volk_32fc_32f_multiply_32fc((lv_32fc_t*)params->reversePlan->input(), spec, params->gain.data(), nFFT);
-                    params->reversePlan->execute();
-
-                    // Overlap-add. Only the first Slen samples of the inverse are
-                    // used; it is not normalized.
+                    // Overlap-add
                     const float scale = 1.0f / nFFT;
-                    const float* __restrict xiF = (const float*)params->reversePlan->getOutput().data();
+                    const float* __restrict even = (const float*)fft.even();
+                    const float* __restrict odd = (const float*)fft.odd();
                     const float* __restrict oldF = (const float*)params->x_old.data();
                     float* __restrict outF = (float*)(xfinal.data() + k);
                     NR_VECTORIZE
-                    for (int z = 0; z < 2 * len1; z++) { outF[z] = oldF[z] + xiF[z] * scale; }
+                    for (int z = 0; z < 2 * len1; z++) { outF[z] = oldF[z] + (even[z] + odd[z]) * scale; }
                     float* __restrict nextF = (float*)params->x_old.data();
                     NR_VECTORIZE
-                    for (int z = 0; z < 2 * len1; z++) { nextF[z] = xiF[2 * len1 + z] * scale; }
+                    for (int z = 0; z < 2 * len1; z++) { nextF[z] = (even[2 * len1 + z] + odd[2 * len1 + z]) * scale; }
                 }
                 return xfinal;
             }

@@ -26,10 +26,9 @@ namespace dsp {
         //   invNoise  1 / noise power
         //   prevPower power of the previous output frame; replaced by this one
         //   first     there is no usable previous frame
-        //   work      n floats
         // Writes the gain, A * exp(E1(A * gamma) / 2) with A = ksi / (1 + ksi).
         void logmmseGain(int n, const float* mag, const float* invNoise, float* prevPower,
-                         float aa, float ksiMin, bool first, float* work, float* gain);
+                         float aa, float ksiMin, bool first, float* gain);
     }
 
     /**
@@ -114,7 +113,7 @@ namespace dsp {
         // add all items together
         float npsum(const FloatArray& v);
         // true if no element is zero (numpy.all on the != 0 mask)
-        bool npall(const FloatArray& v);
+        bool npall(const float* v, int n);
 
         // multiply by scalar
         FloatArray mul(const FloatArray& v, float e);
@@ -124,50 +123,72 @@ namespace dsp {
         // elementwise binary ops
         FloatArray addeach(const FloatArray& v, const FloatArray& w);
         FloatArray muleach(const FloatArray& v, const FloatArray& w);
-        ComplexArray muleach(const FloatArray& v, const ComplexArray& w);
-
-        // copy of v[begin..end)
-        ComplexArray nparange(const ComplexArray& v, int begin, int end);
-
-        // elementwise magnitude of complex array
-        FloatArray npabsolute(const ComplexArray& in);
 
         // centered moving average, only even window sizes
         FloatArray npmavg(const FloatArray& v, int windowSize);
 
-        class ZeroPaddedFFTW {
+        // Transform pair for frames of n samples padded with n zeros. The even
+        // bins of the 2n-point spectrum are the n-point transform of the
+        // frame, the odd bins that of the frame shifted by half a bin. Two
+        // n-point transforms are faster than one of 2n points, and the inverse
+        // leaves out the n samples nobody needs.
+        //
+        // Spectra are in split order: n even bins, then n odd bins.
+        class HalfPaddedFFT {
         public:
-            ZeroPaddedFFTW(bool backward, int buckets) : nbuckets(buckets), reverse(backward) {
-                m_input.assign(buckets, dsp::complex_t{ 0, 0 });
-                m_output.assign(buckets, dsp::complex_t{ 0, 0 });
-                m_plan.planDFT1D(buckets, (fftwf_complex*)m_input.data(), (fftwf_complex*)m_output.data(), backward ? FFTW_BACKWARD : FFTW_FORWARD);
-            }
-            const ComplexArray& getOutput() { return m_output; }
-
-            // For callers that fill the whole input themselves. The reverse
-            // transform is not normalized.
-            dsp::complex_t* input() { return m_input.data(); }
-            void execute() { fftwf_execute(m_plan); }
-
-            const ComplexArray& npfftfft(const ComplexArray& in) {
-                // Zero-pad / truncate in into the plan-bound m_input buffer.
-                auto limit = std::min(in.size(), (size_t)nbuckets);
-                std::copy(in.begin(), in.begin() + limit, m_input.begin());
-                std::fill(m_input.begin() + limit, m_input.end(), dsp::complex_t{ 0, 0 });
-                fftwf_execute(m_plan);
-                if (reverse)
-                    volk_32fc_s32fc_multiply_32fc((lv_32fc_t*)m_output.data(), (lv_32fc_t*)m_output.data(), lv_32fc_t(1.0f / nbuckets, 0.0f), m_output.size());
-                return m_output;
+            HalfPaddedFFT(const FloatArray& window) : n((int)window.size()), m_window(window) {
+                for (auto* a : { &m_in, &m_spectrum, &m_product, &m_out }) { a->assign(2 * n, dsp::complex_t{ 0, 0 }); }
+                m_windowShift.resize(n);
+                m_unshift.resize(n);
+                for (int i = 0; i < n; i++) {
+                    const double phase = 3.14159265358979323846 * i / n;
+                    const float re = (float)std::cos(phase);
+                    const float im = (float)std::sin(phase);
+                    m_windowShift[i] = dsp::complex_t{ window[i] * re, -window[i] * im };
+                    m_unshift[i] = dsp::complex_t{ re, im };
+                }
+                for (int half = 0; half < 2; half++) {
+                    m_forward[half].planDFT1D(n, at(m_in, half), at(m_spectrum, half), FFTW_FORWARD);
+                    m_inverse[half].planDFT1D(n, at(m_product, half), at(m_out, half), FFTW_BACKWARD);
+                }
             }
 
-            private:
-                // Fixed-size working buffers the FFTW plan is bound to; they must never reallocate.
-                ComplexArray m_input;
-                ComplexArray m_output;
-                dsp::buffer::FFTWPlan m_plan;
+            // Applies the window and transforms n samples into spectrum().
+            void forward(const dsp::complex_t* frame) {
+                volk_32fc_32f_multiply_32fc((lv_32fc_t*)m_in.data(), (const lv_32fc_t*)frame, m_window.data(), n);
+                volk_32fc_x2_multiply_32fc((lv_32fc_t*)m_in.data() + n, (const lv_32fc_t*)frame, (const lv_32fc_t*)m_windowShift.data(), n);
+                fftwf_execute(m_forward[0]);
+                fftwf_execute(m_forward[1]);
+            }
 
-                int nbuckets;
-                bool reverse;
+            // Transforms product() back. The first n samples are the sum of
+            // even() and odd(), not normalized.
+            void inverse() {
+                fftwf_execute(m_inverse[0]);
+                fftwf_execute(m_inverse[1]);
+                lv_32fc_t* shifted = (lv_32fc_t*)m_out.data() + n;
+                volk_32fc_x2_multiply_32fc(shifted, shifted, (const lv_32fc_t*)m_unshift.data(), n);
+            }
+
+            const dsp::complex_t* spectrum() const { return m_spectrum.data(); }
+            dsp::complex_t* product() { return m_product.data(); }
+            const dsp::complex_t* even() const { return m_out.data(); }
+            const dsp::complex_t* odd() const { return m_out.data() + n; }
+
+        private:
+            fftwf_complex* at(ComplexArray& a, int half) { return (fftwf_complex*)(a.data() + half * n); }
+
+            const int n;
+            FloatArray m_window;
+            ComplexArray m_windowShift;
+            ComplexArray m_unshift;
+            // The plans are bound to these buffers; they must never reallocate.
+            ComplexArray m_in;
+            ComplexArray m_spectrum;
+            ComplexArray m_product;
+            ComplexArray m_out;
+            dsp::buffer::FFTWPlan m_forward[2];
+            dsp::buffer::FFTWPlan m_inverse[2];
         };
    } // namespace arrays
 } // namespace dsp

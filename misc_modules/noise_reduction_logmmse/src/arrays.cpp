@@ -1,7 +1,6 @@
 #include "arrays.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
 #include <utils/flog.h>
@@ -16,75 +15,37 @@ namespace dsp {
 
     namespace math {
 
-        // Exponential integral E1(x) for x > 0, used to build the lookup table
-        // below. Rational approximations from Abramowitz & Stegun 5.1.53 / 5.1.56,
-        // absolute error < 2e-7, well below the float precision of the table.
-        // Not std::expint: libc++ (Apple clang) does not ship the C++17 special
-        // math functions.
-        static double expintE1(double x) {
-            if (x <= 1.0) {
-                double p = 0.00107857;
-                p = p * x - 0.00976004;
-                p = p * x + 0.05519968;
-                p = p * x - 0.24991055;
-                p = p * x + 0.99999193;
-                p = p * x - 0.57721566;
-                return p - std::log(x);
-            }
-            double num = (((x + 8.5733287401) * x + 18.0590169730) * x + 8.6347608925) * x + 0.2677737343;
-            double den = (((x + 9.5733223454) * x + 25.6329561486) * x + 21.0996530827) * x + 3.9584969228;
-            return num / den * std::exp(-x) / x;
-        }
-
-        // E1 lookup table on an x^(1/4)-spaced grid: entry i holds E1((i / EXPN_GRID)^4),
-        // covering x in [0, 81]. Built once at load time.
-        static constexpr int EXPN_GRID = 1000;
-        static constexpr int EXPN_SIZE = 3001;
-        static const std::array<float, EXPN_SIZE> expnTable = [] {
-            std::array<float, EXPN_SIZE> t;
-            // E1 diverges at x = 0; clamp the first entry to E1(1e-16).
-            t[0] = (float)expintE1(1e-16);
-            for (int i = 1; i < EXPN_SIZE; i++) {
-                double r = (double)i / EXPN_GRID;
-                t[i] = (float)expintE1(r * r * r * r);
-            }
-            return t;
-        }();
-
         void logmmseGain(int n, const float* __restrict mag, const float* __restrict invNoise, float* __restrict prevPower,
-                         float aa, float ksiMin, bool first, float* __restrict work, float* __restrict gain) {
+                         float aa, float ksiMin, bool first, float* __restrict gain) {
             // Without a previous frame ksi = aa + (1 - aa) * max(gamma - 1, 0).
             const float prevWeight = first ? 0.0f : aa;
             const float offset = first ? aa : 0.0f;
             const float floorKsi = first ? 0.0f : ksiMin;
             const float rest = 1.0f - aa;
 
-            // gain = A, work = position in the E1 table. The comparisons are
-            // written so that NaN takes the limit.
+            // The comparisons are written so that NaN takes the limit, and
+            // without arithmetic in their branches, which keeps MSVC from
+            // vectorizing the loop.
             NR_VECTORIZE
             for (int i = 0; i < n; i++) {
                 const float g = mag[i] * mag[i] * invNoise[i];
                 const float gamma = (g < 40.0f) ? g : 40.0f;
-                const float excess = (gamma > 1.0f) ? gamma - 1.0f : 0.0f;
+                const float above = gamma - 1.0f;
+                const float excess = (above > 0.0f) ? above : 0.0f;
                 const float k = prevWeight * prevPower[i] * invNoise[i] + rest * excess + offset;
                 const float ksi = (k > floorKsi) ? k : floorKsi;
                 // Keeps A at 1 instead of inf / inf
                 const float bounded = (ksi < 1e30f) ? ksi : 1e30f;
                 const float a = bounded / (bounded + 1.0f);
-                gain[i] = a;
-                work[i] = std::sqrt(std::sqrt(a * gamma)) * (float)EXPN_GRID;
-            }
-            // A * gamma <= 40, so the position stays inside the table.
-            for (int i = 0; i < n; i++) {
-                const int k = (int)work[i];
-                const float e = expnTable[k];
-                work[i] = 0.5f * (e + (expnTable[k + 1] - e) * (work[i] - (float)k));
-            }
-            volk_32f_expfast_32f(work, work, n);
-            NR_VECTORIZE
-            for (int i = 0; i < n; i++) {
-                gain[i] *= work[i];
-                const float out = mag[i] * gain[i];
+                const float root = std::sqrt(a * gamma);
+                const float s = (root > 1e-8f) ? root : 1e-8f;
+                // s * exp(E1(s * s) / 2) has no singularity. This fit has a
+                // relative error below 2.1e-5 for s * s <= 40.
+                const float p = ((((0.0546877686f * s + 0.067009679f) * s + 0.0456052104f) * s + 0.513756753f) * s - 0.0387875123f) * s + 0.749291083f;
+                const float q = (((0.0556891522f * s + 0.0472776621f) * s + 0.196996432f) * s - 0.0529453769f) * s + 1.0f;
+                const float result = a * p / (q * s);
+                gain[i] = result;
+                const float out = mag[i] * result;
                 prevPower[i] = out * out;
             }
         }
@@ -238,10 +199,11 @@ namespace dsp {
             return f;
         }
 
-        bool npall(const FloatArray& v) {
+        bool npall(const float* v, int n) {
             // No early exit: usually there is no zero, and the loop vectorizes.
             int zeros = 0;
-            for (auto d : v) { zeros += (d == 0); }
+            NR_VECTORIZE
+            for (int i = 0; i < n; i++) { zeros += (v[i] == 0); }
             return zeros == 0;
         }
 
@@ -269,24 +231,6 @@ namespace dsp {
         FloatArray muleach(const FloatArray& v, const FloatArray& w) {
             FloatArray retval(v.size());
             volk_32f_x2_multiply_32f(retval.data(), v.data(), w.data(), v.size());
-            return retval;
-        }
-
-        // multiply complex array by real array
-        ComplexArray muleach(const FloatArray& v, const ComplexArray& w) {
-            ComplexArray retval(v.size());
-            volk_32fc_32f_multiply_32fc((lv_32fc_t*)retval.data(), (const lv_32fc_t*)w.data(), v.data(), v.size());
-            return retval;
-        }
-
-        // array range
-        ComplexArray nparange(const ComplexArray& v, int begin, int end) {
-            return ComplexArray(v.begin() + begin, v.begin() + end);
-        }
-
-        FloatArray npabsolute(const ComplexArray& in) {
-            FloatArray retval(in.size());
-            volk_32fc_magnitude_32f(retval.data(), (const lv_32fc_t*)in.data(), in.size());
             return retval;
         }
 
