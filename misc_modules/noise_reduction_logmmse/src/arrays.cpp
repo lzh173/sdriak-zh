@@ -51,15 +51,42 @@ namespace dsp {
             return t;
         }();
 
-        float expn(float q) {
-            // Clamp instead of extrapolating: E1 saturates near 0 and underflows
-            // to 0 past x = 81, so the edge entries are the correct limits.
-            if (!(q > 0.0f)) return expnTable[0]; // also catches NaN
-            double index = std::sqrt(std::sqrt((double)q)) * EXPN_GRID;
-            if (index >= EXPN_SIZE - 1) return expnTable[EXPN_SIZE - 1];
-            int i = (int)index;
-            float f = (float)(index - i);
-            return expnTable[i] + (expnTable[i + 1] - expnTable[i]) * f;
+        void logmmseGain(int n, const float* __restrict mag, const float* __restrict invNoise, float* __restrict prevPower,
+                         float aa, float ksiMin, bool first, float* __restrict work, float* __restrict gain) {
+            // Without a previous frame ksi = aa + (1 - aa) * max(gamma - 1, 0).
+            const float prevWeight = first ? 0.0f : aa;
+            const float offset = first ? aa : 0.0f;
+            const float floorKsi = first ? 0.0f : ksiMin;
+            const float rest = 1.0f - aa;
+
+            // gain = A, work = position in the E1 table. The comparisons are
+            // written so that NaN takes the limit.
+            NR_VECTORIZE
+            for (int i = 0; i < n; i++) {
+                const float g = mag[i] * mag[i] * invNoise[i];
+                const float gamma = (g < 40.0f) ? g : 40.0f;
+                const float excess = (gamma > 1.0f) ? gamma - 1.0f : 0.0f;
+                const float k = prevWeight * prevPower[i] * invNoise[i] + rest * excess + offset;
+                const float ksi = (k > floorKsi) ? k : floorKsi;
+                // Keeps A at 1 instead of inf / inf
+                const float bounded = (ksi < 1e30f) ? ksi : 1e30f;
+                const float a = bounded / (bounded + 1.0f);
+                gain[i] = a;
+                work[i] = std::sqrt(std::sqrt(a * gamma)) * (float)EXPN_GRID;
+            }
+            // A * gamma <= 40, so the position stays inside the table.
+            for (int i = 0; i < n; i++) {
+                const int k = (int)work[i];
+                const float e = expnTable[k];
+                work[i] = 0.5f * (e + (expnTable[k + 1] - e) * (work[i] - (float)k));
+            }
+            volk_32f_expfast_32f(work, work, n);
+            NR_VECTORIZE
+            for (int i = 0; i < n; i++) {
+                gain[i] *= work[i];
+                const float out = mag[i] * gain[i];
+                prevPower[i] = out * out;
+            }
         }
 
         bool linearInterpolateHoles(float *arr, int narr) {
@@ -212,12 +239,10 @@ namespace dsp {
         }
 
         bool npall(const FloatArray& v) {
-            for (auto d : v) {
-                if (d == 0) {
-                    return false;
-                }
-            }
-            return true;
+            // No early exit: usually there is no zero, and the loop vectorizes.
+            int zeros = 0;
+            for (auto d : v) { zeros += (d == 0); }
+            return zeros == 0;
         }
 
         // multiply by scalar
@@ -233,36 +258,10 @@ namespace dsp {
             return retval;
         }
 
-        // add scalar to all items
-        FloatArray add(const FloatArray& v, float e) {
-            FloatArray retval(v.size());
-            int limit = (int)v.size();
-            auto* src = v.data();
-            auto* dst = retval.data();
-            for (int i=0; i<limit; i++) {
-                dst[i] = src[i] + e;
-            }
-            return retval;
-        }
-
         // add two arrays
         FloatArray addeach(const FloatArray& v, const FloatArray& w) {
             FloatArray retval(v.size());
             volk_32f_x2_add_32f(retval.data(), v.data(), w.data(), v.size());
-            return retval;
-        }
-
-        // subtract two arrays
-        FloatArray subeach(const FloatArray& v, const FloatArray& w) {
-            FloatArray retval(v.size());
-            volk_32f_x2_subtract_32f(retval.data(), v.data(), w.data(), v.size());
-            return retval;
-        }
-
-        // add two arrays
-        ComplexArray addeach(const ComplexArray& v, const ComplexArray& w) {
-            ComplexArray retval(v.size());
-            volk_32fc_x2_add_32fc((lv_32fc_t*)retval.data(), (const lv_32fc_t*)v.data(), (const lv_32fc_t*)w.data(), v.size());
             return retval;
         }
 
@@ -280,59 +279,14 @@ namespace dsp {
             return retval;
         }
 
-        FloatArray diveach(const FloatArray& v, const FloatArray& w) {
-            FloatArray retval(v.size());
-            volk_32f_x2_divide_32f(retval.data(), v.data(), w.data(), v.size());
-            return retval;
-        }
-
-        FloatArray npminimum(FloatArray v, float lim) {
-            for (auto& d : v) {
-                if (d > lim) {
-                    d = lim;
-                }
-            }
-            return v;
-        }
-
-        FloatArray npmaximum(FloatArray v, float lim) {
-            for (auto& d : v) {
-                if (d < lim) {
-                    d = lim;
-                }
-            }
-            return v;
-        }
-
         // array range
         ComplexArray nparange(const ComplexArray& v, int begin, int end) {
             return ComplexArray(v.begin() + begin, v.begin() + end);
         }
 
-        // update array in-place
-        void nparangeset(ComplexArray& v, int begin, const ComplexArray& part) {
-            std::copy(part.begin(), part.end(), v.begin() + begin);
-        }
-
-        FloatArray npexp(const FloatArray& v) {
-            FloatArray retval(v.size());
-            volk_32f_expfast_32f(retval.data(), v.data(), v.size());
-            return retval;
-        }
-
         FloatArray npabsolute(const ComplexArray& in) {
             FloatArray retval(in.size());
             volk_32fc_magnitude_32f(retval.data(), (const lv_32fc_t*)in.data(), in.size());
-            return retval;
-        }
-
-        FloatArray scipyspecialexpn(const FloatArray& in) {
-            FloatArray retval(in.size());
-            auto rvD = retval.data();
-            auto inD = in.data();
-            for (size_t q = 0; q < in.size(); q++) {
-                rvD[q] = dsp::math::expn(inD[q]);
-            }
             return retval;
         }
 

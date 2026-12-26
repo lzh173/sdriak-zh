@@ -61,10 +61,15 @@ namespace dsp {
                     backgroundNoiseCalculator.reset();
                 }
 
-                // Takes the frame by value: callers pass std::move once they
-                // are done with the buffer, so the deque adopts it without a
-                // deep copy.
-                void add_noise_history(FloatArray noise) {
+                // Work buffers of logmmse_all()
+                FloatArray sig;
+                FloatArray inv_noise;
+                FloatArray work;
+                FloatArray gain;
+
+                // Adopts the buffer of the frame. Once the history is full,
+                // `noise` gets the buffer that dropped out, for the next frame.
+                void add_noise_history(FloatArray& noise) {
                     if (hold) {
                         return;
                     }
@@ -73,28 +78,36 @@ namespace dsp {
                         return;
                     }
                     noise_history.emplace_back(std::move(noise));
+                    noise.clear();
                     // deque guarantees back() stays valid through the
                     // pop_front() trimming below (history length >= 200).
                     const FloatArray& latest = noise_history.back();
                     volk_32f_x2_add_32f(sums.data(), sums.data(), latest.data(), nFFT);
                     while (noise_history.size() > noise_history_len()) {
                         volk_32f_x2_subtract_32f(sums.data(), sums.data(), noise_history.front().data(), nFFT);
+                        noise = std::move(noise_history.front());
                         noise_history.pop_front();
                     }
 
-                    auto noiseAvg = div(sums, (float)noise_history.size());
-
-                    auto diff = subeach(latest, noiseAvg);
-                    diff = muleach(diff, diff);
-
-                    volk_32f_x2_add_32f(devs.data(), devs.data(), diff.data(), nFFT);
-                    dev_history.emplace_back(std::move(diff));
-
-                    while (dev_history.size() > noise_history_len()) {
+                    FloatArray diff;
+                    if (dev_history.size() >= noise_history_len()) {
                         volk_32f_x2_subtract_32f(devs.data(), devs.data(), dev_history.front().data(), nFFT);
+                        diff = std::move(dev_history.front());
                         dev_history.pop_front();
                     }
-
+                    diff.resize(nFFT);
+                    const float scale = 1.0f / (float)noise_history.size();
+                    const float* __restrict l = latest.data();
+                    const float* __restrict sum = sums.data();
+                    float* __restrict dst = diff.data();
+                    float* __restrict total = devs.data();
+                    NR_VECTORIZE
+                    for (int z = 0; z < nFFT; z++) {
+                        const float d = l[z] - sum[z] * scale;
+                        dst[z] = d * d;
+                        total[z] += dst[z];
+                    }
+                    dev_history.emplace_back(std::move(diff));
                 }
 
                 BackgroundNoiseCalculator backgroundNoiseCalculator;
@@ -156,12 +169,12 @@ namespace dsp {
                     params->forwardPlan->npfftfft(muleach(params->win, nparange(x, j, j + params->Slen)));
                     auto noise = npabsolute(params->forwardPlan->getOutput());
                     noise_mean = addeach(noise_mean, noise);
-                    params->add_noise_history(std::move(noise));
+                    params->add_noise_history(noise);
                 }
                 params->noise_mu2 = div(noise_mean, noise_frames);
                 params->noise_mu2 = npmavg(params->noise_mu2, 120);
                 params->noise_mu2 = muleach(params->noise_mu2, params->noise_mu2);
-                params->Xk_prev = npzeros(params->len1);
+                params->Xk_prev = npzeros(params->nFFT);
                 params->x_old = npzeros_c(params->len1);
                 params->ksi_min = ::pow(10, -25.0 / 10.0);
             }
@@ -175,48 +188,54 @@ namespace dsp {
                 }
                 auto Nframes = floor(inputLen / params->len2) - floor(params->Slen / params->len2);
                 params->update_noise_mu2();
-                auto xfinal = npzeros_c(Nframes * params->len2);
+                const int nFFT = params->nFFT;
+                const int Slen = params->Slen;
+                const int len1 = params->len1;
+                params->inv_noise.resize(nFFT);
+                params->work.resize(nFFT);
+                params->gain.resize(nFFT);
+                for (int z = 0; z < nFFT; z++) {
+                    // Digital silence has no noise power at all.
+                    params->inv_noise[z] = 1.0f / std::max(params->noise_mu2[z], 1e-30f);
+                }
+                ComplexArray xfinal(Nframes * params->len2);
                 for (int k = 0; k < Nframes * params->len2; k += params->len2) {
-                    auto insign = muleach(params->win, nparange(x, k, k + params->Slen));
-                    params->forwardPlan->npfftfft(insign);
-                    const auto& spec = params->forwardPlan->getOutput();
-                    auto sig = npabsolute(spec);
-                    auto sigD = sig.data();
-                    for (auto z = 1; z < sig.size(); z++) {
-                        if (sigD[z] == 0) {
-                            sigD[z] = sigD[z - 1];      // for some reason fft returns 0 instead if small value
+                    lv_32fc_t* in = (lv_32fc_t*)params->forwardPlan->input();
+                    volk_32fc_32f_multiply_32fc(in, (const lv_32fc_t*)x.data() + k, params->win.data(), Slen);
+                    std::fill(in + Slen, in + nFFT, lv_32fc_t(0, 0));
+                    params->forwardPlan->execute();
+                    const lv_32fc_t* spec = (const lv_32fc_t*)params->forwardPlan->getOutput().data();
+
+                    FloatArray& sig = params->sig;
+                    sig.resize(nFFT);
+                    volk_32fc_magnitude_32f(sig.data(), spec, nFFT);
+                    if (!npall(sig)) {
+                        for (int z = 1; z < nFFT; z++) {
+                            if (sig[z] == 0) {
+                                sig[z] = sig[z - 1];      // for some reason fft returns 0 instead if small value
+                            }
                         }
                     }
-                    auto sig2 = muleach(sig, sig);
 
-                    auto gammak = npminimum(diveach(sig2, params->noise_mu2), 40);
-                    FloatArray ksi;
-                    if (!npall(params->Xk_prev)) {
-                        ksi = add(mul(npmaximum(add(gammak, -1), 0), 1 - params->aa), params->aa);
-                    } else {
-                        const FloatArray d1 = diveach(mul(params->Xk_prev, params->aa), params->noise_mu2);
-                        const FloatArray m1 = mul(npmaximum(add(gammak, -1), 0), (1 - params->aa));
-                        ksi = addeach(d1, m1);
-                        ksi = npmaximum(std::move(ksi), params->ksi_min);
-                    }
-                    auto A = diveach(ksi, add(ksi, 1));
-                    auto vk = muleach(A, gammak);
-                    auto ei_vk = mul(scipyspecialexpn(vk), 0.5);
-                    auto hw = muleach(A, npexp(ei_vk));
-                    auto sigHw = muleach(sig, hw);
-                    params->Xk_prev = muleach(sigHw, sigHw);
-                    // Deferred from right after the hole-filling loop: this is
-                    // past sig's last read, so the history can adopt the
-                    // buffer instead of copying it. The intervening math does
-                    // not touch sums/devs/noise_history, so the ordering is
-                    // equivalent.
-                    params->add_noise_history(std::move(sig));
-                    auto hwmulspec = muleach(hw, spec);
-                    params->reversePlan->npfftfft(hwmulspec);
-                    const auto& xi_w0 = params->reversePlan->getOutput();
-                    auto final = addeach(params->x_old, nparange(xi_w0, 0, params->len1));
-                    nparangeset(xfinal, k, final);
-                    params->x_old = nparange(xi_w0, params->len1, params->Slen);
+                    const bool first = !npall(params->Xk_prev);
+                    ::dsp::math::logmmseGain(nFFT, sig.data(), params->inv_noise.data(), params->Xk_prev.data(),
+                                             params->aa, params->ksi_min, first, params->work.data(), params->gain.data());
+
+                    params->add_noise_history(sig);
+                    volk_32fc_32f_multiply_32fc((lv_32fc_t*)params->reversePlan->input(), spec, params->gain.data(), nFFT);
+                    params->reversePlan->execute();
+
+                    // Overlap-add. Only the first Slen samples of the inverse are
+                    // used; it is not normalized.
+                    const float scale = 1.0f / nFFT;
+                    const float* __restrict xiF = (const float*)params->reversePlan->getOutput().data();
+                    const float* __restrict oldF = (const float*)params->x_old.data();
+                    float* __restrict outF = (float*)(xfinal.data() + k);
+                    NR_VECTORIZE
+                    for (int z = 0; z < 2 * len1; z++) { outF[z] = oldF[z] + xiF[z] * scale; }
+                    float* __restrict nextF = (float*)params->x_old.data();
+                    NR_VECTORIZE
+                    for (int z = 0; z < 2 * len1; z++) { nextF[z] = xiF[2 * len1 + z] * scale; }
                 }
                 return xfinal;
             }

@@ -5,15 +5,31 @@
 #include <dsp/buffer/fftw.h>
 #include <dsp/block.h>
 
+// Put before a float loop. Clang does not vectorize those for 32-bit ARM on its
+// own, because NEON flushes denormals there. That is harmless here.
+#if defined(__clang__)
+#define NR_VECTORIZE _Pragma("clang loop vectorize(enable)")
+#else
+#define NR_VECTORIZE
+#endif
+
 namespace dsp {
 
     namespace math {
 
-        // Exponential integral E1(x), table-driven (see arrays.cpp).
-        float expn(float q);
         // Fill zero-valued gaps in arr by linear interpolation between the
         // surrounding non-zero samples; returns false if arr is all zeros.
         bool linearInterpolateHoles(float *arr, int narr);
+
+        // LogMMSE gain of one frame, bin by bin.
+        //   mag       magnitude of the spectrum
+        //   invNoise  1 / noise power
+        //   prevPower power of the previous output frame; replaced by this one
+        //   first     there is no usable previous frame
+        //   work      n floats
+        // Writes the gain, A * exp(E1(A * gamma) / 2) with A = ksi / (1 + ksi).
+        void logmmseGain(int n, const float* mag, const float* invNoise, float* prevPower,
+                         float aa, float ksiMin, bool first, float* work, float* gain);
     }
 
     /**
@@ -24,9 +40,8 @@ namespace dsp {
      * code with raw VOLK instead (see add_noise_history in logmmse.h).
      *
      * Arrays are std::vector values: functions take const references and
-     * return fresh vectors; clamp-style ops (npminimum, npmaximum) take
-     * their argument by value and reuse its storage, so pass a temporary or
-     * std::move an lvalue you no longer need.
+     * return fresh vectors. The per-frame path of logmmse_all() does not use
+     * them; it works in place on the buffers of SavedParamsC.
      */
     namespace arrays {
 
@@ -105,32 +120,17 @@ namespace dsp {
         FloatArray mul(const FloatArray& v, float e);
         // divide by scalar
         FloatArray div(const FloatArray& v, float e);
-        // add scalar to all items
-        FloatArray add(const FloatArray& v, float e);
 
         // elementwise binary ops
         FloatArray addeach(const FloatArray& v, const FloatArray& w);
-        FloatArray subeach(const FloatArray& v, const FloatArray& w);
         FloatArray muleach(const FloatArray& v, const FloatArray& w);
-        FloatArray diveach(const FloatArray& v, const FloatArray& w);
-        ComplexArray addeach(const ComplexArray& v, const ComplexArray& w);
         ComplexArray muleach(const FloatArray& v, const ComplexArray& w);
-
-        // clamp to at most / at least lim; reuses v's storage
-        FloatArray npminimum(FloatArray v, float lim);
-        FloatArray npmaximum(FloatArray v, float lim);
 
         // copy of v[begin..end)
         ComplexArray nparange(const ComplexArray& v, int begin, int end);
-        // copy part into v starting at begin
-        void nparangeset(ComplexArray& v, int begin, const ComplexArray& part);
 
-        // elementwise exp (VOLK expfast: ~1e-4 relative error)
-        FloatArray npexp(const FloatArray& v);
         // elementwise magnitude of complex array
         FloatArray npabsolute(const ComplexArray& in);
-        // elementwise E1 (scipy.special.expn(1, x))
-        FloatArray scipyspecialexpn(const FloatArray& in);
 
         // centered moving average, only even window sizes
         FloatArray npmavg(const FloatArray& v, int windowSize);
@@ -143,6 +143,11 @@ namespace dsp {
                 m_plan.planDFT1D(buckets, (fftwf_complex*)m_input.data(), (fftwf_complex*)m_output.data(), backward ? FFTW_BACKWARD : FFTW_FORWARD);
             }
             const ComplexArray& getOutput() { return m_output; }
+
+            // For callers that fill the whole input themselves. The reverse
+            // transform is not normalized.
+            dsp::complex_t* input() { return m_input.data(); }
+            void execute() { fftwf_execute(m_plan); }
 
             const ComplexArray& npfftfft(const ComplexArray& in) {
                 // Zero-pad / truncate in into the plan-bound m_input buffer.
