@@ -1,0 +1,125 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b6e4666..acc4abd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -131,6 +131,28 @@ endif ()
+ 
+ include (CheckCCompilerFlag)
+ 
++# Build the kernels of every SIMD level the target CPU family can have. The
++# planner picks among them at run time.
++option (ENABLE_SIMD "Compile the SIMD kernels for the target CPU" OFF)
++if (ENABLE_SIMD)
++  include (CheckCSourceCompiles)
++  check_c_source_compiles ("
++    #if !defined(__x86_64__) && !defined(_M_X64) && !defined(__i386__) && !defined(_M_IX86) || defined(_M_ARM64EC)
++    #error other CPU
++    #endif
++    int main(void) { return 0; }" TARGET_IS_X86)
++  check_c_source_compiles ("
++    #if !defined(__ARM_NEON) && !defined(__ARM_NEON__) && !defined(_M_ARM64) || defined(_M_ARM64EC)
++    #error no NEON
++    #endif
++    int main(void) { return 0; }" HAVE_NEON)
++  if (TARGET_IS_X86)
++    set (ENABLE_SSE2 ON)
++    set (ENABLE_AVX ON)
++    set (ENABLE_AVX2 ON)
++  endif ()
++endif ()
++
+ if (ENABLE_SSE)
+   foreach (FLAG "-msse" "/arch:SSE")
+     unset (HAVE_SSE CACHE)
+@@ -275,6 +297,11 @@ if (HAVE_AVX)
+   list (APPEND SOURCEFILES ${fftw_dft_simd_avx_SOURCE} ${fftw_rdft_simd_avx_SOURCE})
+ endif ()
+ 
++if (HAVE_NEON)
++  file (GLOB fftw_simd_neon_SOURCE dft/simd/neon/*.c rdft/simd/neon/*.c)
++  list (APPEND SOURCEFILES ${fftw_simd_neon_SOURCE})
++endif ()
++
+ if (HAVE_AVX2)
+   list (APPEND SOURCEFILES ${fftw_dft_simd_avx2_SOURCE} ${fftw_rdft_simd_avx2_SOURCE})
+ endif ()
+@@ -319,14 +346,14 @@ endif ()
+ if (HAVE_SSE2)
+   target_compile_options (${fftw3_lib} PRIVATE ${SSE2_FLAG})
+ endif ()
++# Only the kernels: the rest of the library has to run on every CPU.
+ if (HAVE_AVX)
+-  target_compile_options (${fftw3_lib} PRIVATE ${AVX_FLAG})
++  set_source_files_properties (${fftw_dft_simd_avx_SOURCE} ${fftw_rdft_simd_avx_SOURCE}
++    PROPERTIES COMPILE_OPTIONS "${AVX_FLAG}")
+ endif ()
+ if (HAVE_AVX2)
+-  target_compile_options (${fftw3_lib} PRIVATE ${AVX2_FLAG})
+-endif ()
+-if (HAVE_FMA)
+-  target_compile_options (${fftw3_lib} PRIVATE ${FMA_FLAG})
++  set_source_files_properties (${fftw_dft_simd_avx2_SOURCE} ${fftw_rdft_simd_avx2_SOURCE}
++    PROPERTIES COMPILE_OPTIONS "${AVX2_FLAG};${FMA_FLAG}")
+ endif ()
+ if (HAVE_LIBM)
+   target_link_libraries (${fftw3_lib} m)
+diff --git a/cmake.config.h.in b/cmake.config.h.in
+index 1f4c505..8c61b38 100644
+--- a/cmake.config.h.in
++++ b/cmake.config.h.in
+@@ -200,7 +200,7 @@
+ /* #undef HAVE_MPI */
+ 
+ /* Define to enable ARM NEON optimizations. */
+-/* #undef HAVE_NEON */
++#cmakedefine HAVE_NEON 1
+ 
+ /* Define if OpenMP is enabled */
+ #cmakedefine HAVE_OPENMP
+diff --git a/simd-support/neon.c b/simd-support/neon.c
+index 196959c..7c25f5e 100644
+--- a/simd-support/neon.c
++++ b/simd-support/neon.c
+@@ -23,8 +23,10 @@
+ 
+ #if HAVE_NEON
+ 
+-/* check for an environment where signals are known to work */
+-#if defined(unix) || defined(linux)
++/* The check below executes an ARM-mode instruction, which means something else
++   in Thumb and AArch64 code. The build enables NEON only when it is part of
++   the target, so there is nothing to check. */
++#if 0
+   # include <signal.h>
+   # include <setjmp.h>
+ 
+diff --git a/simd-support/simd-neon.h b/simd-support/simd-neon.h
+index faacce2..fa97fb6 100644
+--- a/simd-support/simd-neon.h
++++ b/simd-support/simd-neon.h
+@@ -53,7 +53,15 @@
+    ordering.  VLIT may or may not be wrong for big-endian systems. */
+ typedef DS(float64x2_t, float32x4_t) V;
+ 
+-#ifdef FFTW_SINGLE
++#if defined(FFTW_SINGLE) && defined(_MSC_VER) && !defined(__clang__)
++/* The vector type of MSVC is a union that starts with integer lanes. */
++static __inline V fftwf_vlit(float x0, float x1)
++{
++     const float x[4] = {x0, x1, x0, x1};
++     return vld1q_f32(x);
++}
++#  define VLIT(x0, x1) fftwf_vlit((float)(x0), (float)(x1))
++#elif defined(FFTW_SINGLE)
+ #  define VLIT(x0, x1) {x0, x1, x0, x1}
+ #else
+ #  define VLIT(x0, x1) {x0, x1}
+@@ -159,7 +167,7 @@ static inline void STM4(R *x, V v, INT ovs, const R *aligned_like)
+ static inline V VCONJ(V x)
+ {
+ #ifdef FFTW_SINGLE
+-     static const uint32x4_t pm = {0, 0x80000000u, 0, 0x80000000u};
++     const uint32x4_t pm = vreinterpretq_u32_u64(vdupq_n_u64(0x8000000000000000ull));
+      return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(x), pm));
+ #else
+     static const uint64x2_t pm = {0, 0x8000000000000000ull};

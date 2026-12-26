@@ -1,6 +1,6 @@
 #
 # FFTW3 — single-precision float build (matches Android kit / SDRIAK usage).
-# Pure-CMake upstream, simplest possible recipe.
+# Built with the SIMD kernels of the target CPU, see patch_fftw3.cmake.
 #
 # Hash sourced from https://www.fftw.org/release-notes.html — verify on first
 # successful build and pin if it diverges.
@@ -8,8 +8,10 @@
 add_cmake_project(fftw3
     URL https://www.fftw.org/fftw-3.3.10.tar.gz
     URL_HASH SHA256=56c932549852cddcfafdab3820b0200c7742675be92179e59e6215b340e26467
+    PATCH_COMMAND ${CMAKE_COMMAND} -DSRC=<SOURCE_DIR> -P ${CMAKE_CURRENT_LIST_DIR}/patch_fftw3.cmake
     CMAKE_ARGS
         -DENABLE_FLOAT=ON
+        -DENABLE_SIMD=ON
         -DBUILD_TESTS=OFF
         -DDISABLE_FORTRAN=ON
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON
