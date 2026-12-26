@@ -147,6 +147,30 @@ namespace backend {
         common::setUserScaleFactor(scaleState, newFactor);
     }
 
+    // When to try again to create a surface that failed: soon at first, so that a
+    // short failure goes unnoticed, then less and less often.
+    struct SurfaceRetry {
+        using Clock = std::chrono::steady_clock;
+        static constexpr std::chrono::milliseconds kFirstDelay{ 50 };
+        static constexpr std::chrono::milliseconds kLongestDelay{ 1000 };
+        Clock::time_point next{};   // due at once
+        std::chrono::milliseconds delay = kFirstDelay;
+
+        void reset() { *this = SurfaceRetry(); }
+        void failed(Clock::time_point now) {
+            next = now + delay;
+            delay = (std::min)(delay * 2, kLongestDelay);
+        }
+        bool due(Clock::time_point now) const { return now >= next; }
+        // Rounded up, at most limitMs
+        int waitMs(Clock::time_point now, int limitMs) const {
+            if (due(now)) { return 0; }
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(next - now).count() + 1;
+            return (int)(std::min<long long>)(left, limitMs);
+        }
+    };
+    static SurfaceRetry surfaceRetry;
+
     // Fails when the activity is destroyed before it gets a window.
     bool doPartialInit() {
         std::string root = (std::string)core::args["root"];
@@ -219,6 +243,7 @@ namespace backend {
             flog::warn("APP_CMD_INIT_WINDOW");
             if (pauseRendering && !waitingForWindow) {
                 pauseRendering = !doPartialInit();
+                surfaceRetry.reset();
             }
             resumeSleepTimer();
             break;
@@ -790,20 +815,27 @@ namespace backend {
 
     // First start only, before the core exists and with no handlers installed.
     // A window can die while its surface is being created: tries again with the
-    // next one, or with the same one after a second. Fails when the activity is
-    // destroyed.
+    // same one or with the next. Fails when the activity is destroyed.
     static bool openFirstSurface() {
-        constexpr int kAttempts = 5;
-        for (int attempt = 1; !openSurface(); attempt++) {
+        constexpr int kPollMs = 30;
+        constexpr std::chrono::seconds kGiveUpAfter{ 5 };
+        SurfaceRetry retry;
+        SurfaceRetry::Clock::duration waited{};   // with a window at hand
+        while (!openSurface()) {
             if (app->destroyRequested) { return false; }
             // Closing silently would hide the reason; this gets into the crash report.
-            if (attempt == kAttempts) { __android_log_assert(nullptr, _LogTag, "No OpenGL ES 3 surface after %d attempts", attempt); }
-            const auto retryAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-            while (app->window && !app->destroyRequested && std::chrono::steady_clock::now() < retryAt) {
+            if (waited >= kGiveUpAfter) { __android_log_assert(nullptr, _LogTag, "No OpenGL ES 3 surface after 5 seconds"); }
+            const auto start = SurfaceRetry::Clock::now();
+            retry.failed(start);
+            auto now = start;
+            while (app->window && !app->destroyRequested && !retry.due(now)) {
                 int events;
                 struct android_poll_source* source = nullptr;
-                if (ALooper_pollOnce(30, nullptr, &events, (void**)&source) >= 0 && source) { source->process(app, source); }
+                if (ALooper_pollOnce(retry.waitMs(now, kPollMs), nullptr, &events, (void**)&source) >= 0 && source) { source->process(app, source); }
+                now = SurfaceRetry::Clock::now();
             }
+            waited += now - start;
+            if (!app->window) { retry.reset(); }
         }
         return true;
     }
@@ -876,6 +908,11 @@ namespace backend {
             }
         } unbind;
 
+        // A window can outlive the failure to create its surface. No event
+        // announces that it works again, so the loop keeps trying.
+        surfaceRetry.reset();
+        const auto surfaceMissing = [] { return _EglDisplay == EGL_NO_DISPLAY && pauseRendering && app->window; };
+
         bool tasksPending = false;
         while (true) {
             int out_events;
@@ -884,6 +921,7 @@ namespace backend {
             // Block only while nothing is drawn and no task is queued.
             const bool drawing = _EglDisplay != EGL_NO_DISPLAY && !pauseRendering && !sleepRenderPaused;
             int timeout = (drawing || tasksPending) ? 0 : kIdlePollMs;
+            if (surfaceMissing()) { timeout = surfaceRetry.waitMs(SurfaceRetry::Clock::now(), timeout); }
             while (true) {
                 int poll_result = ALooper_pollOnce(timeout, NULL, &out_events, (void**)&out_data);
                 timeout = 0;
@@ -913,6 +951,11 @@ namespace backend {
             if (_EglDisplay == EGL_NO_DISPLAY) {
                 // Source deadlines and reconnects also run without a window.
                 gui::mainWindow.serviceSourcesWithoutFrame();
+                if (surfaceMissing() && surfaceRetry.due(SurfaceRetry::Clock::now())) {
+                    pauseRendering = !doPartialInit();
+                    if (pauseRendering) { surfaceRetry.failed(SurfaceRetry::Clock::now()); }
+                    else { surfaceRetry.reset(); }
+                }
                 continue;
             }
 
