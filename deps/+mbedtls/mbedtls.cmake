@@ -20,6 +20,9 @@ add_cmake_project(mbedtls
     GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
     GIT_TAG        v3.6.7
     GIT_SHALLOW    ON
+    PATCH_COMMAND  ${CMAKE_COMMAND}
+                       -DSRC=<SOURCE_DIR>
+                       -P ${CMAKE_CURRENT_LIST_DIR}/patch_mbedtls.cmake
     CMAKE_ARGS
         -DENABLE_PROGRAMS=OFF
         -DENABLE_TESTING=OFF
