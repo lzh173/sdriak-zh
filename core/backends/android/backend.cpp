@@ -737,6 +737,50 @@ namespace backend {
         return 0;
     }
 
+    static bool eglFailed(const char* call) {
+        flog::error("{0} failed, EGL error {1}", call, (int)eglGetError());
+        return false;
+    }
+
+    static bool createEglSurface() {
+        _EglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (_EglDisplay == EGL_NO_DISPLAY) { return eglFailed("eglGetDisplay"); }
+        if (!eglInitialize(_EglDisplay, 0, 0)) { return eglFailed("eglInitialize"); }
+
+        // Get the first matching config
+        const EGLint configAttributes[] = { EGL_BLUE_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE };
+        EGLConfig config;
+        EGLint configCount = 0;
+        if (!eglChooseConfig(_EglDisplay, configAttributes, &config, 1, &configCount) || !configCount) { return eglFailed("eglChooseConfig"); }
+        EGLint format;
+        if (!eglGetConfigAttrib(_EglDisplay, config, EGL_NATIVE_VISUAL_ID, &format)) { return eglFailed("eglGetConfigAttrib"); }
+        ANativeWindow_setBuffersGeometry(app->window, 0, 0, format);
+
+        const EGLint contextAttributes[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+        _EglContext = eglCreateContext(_EglDisplay, config, EGL_NO_CONTEXT, contextAttributes);
+        if (_EglContext == EGL_NO_CONTEXT) { return eglFailed("eglCreateContext"); }
+        _EglSurface = eglCreateWindowSurface(_EglDisplay, config, app->window, NULL);
+        if (_EglSurface == EGL_NO_SURFACE) { return eglFailed("eglCreateWindowSurface"); }
+        if (!eglMakeCurrent(_EglDisplay, _EglSurface, _EglSurface, _EglContext)) { return eglFailed("eglMakeCurrent"); }
+        return true;
+    }
+
+    // Also cleans up after a createEglSurface() that failed half way.
+    static void releaseEglSurface() {
+        if (_EglDisplay != EGL_NO_DISPLAY) {
+            eglMakeCurrent(_EglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            if (_EglContext != EGL_NO_CONTEXT) { eglDestroyContext(_EglDisplay, _EglContext); }
+            if (_EglSurface != EGL_NO_SURFACE) { eglDestroySurface(_EglDisplay, _EglSurface); }
+            eglTerminate(_EglDisplay);
+        }
+
+        _EglDisplay = EGL_NO_DISPLAY;
+        _EglContext = EGL_NO_CONTEXT;
+        _EglSurface = EGL_NO_SURFACE;
+
+        if (app->window) { ANativeWindow_release(app->window); }
+    }
+
     int init(std::string resDir) {
         flog::warn("Backend init");
         float userScaleFactor = common::configUserScaleFactor();
@@ -744,37 +788,9 @@ namespace backend {
         // Get window
         if (aquireWindow() < 0) { return -1; }
 
-        // EGL Init
-        {
-            _EglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-            if (_EglDisplay == EGL_NO_DISPLAY)
-                __android_log_print(ANDROID_LOG_ERROR, _LogTag, "%s", "eglGetDisplay(EGL_DEFAULT_DISPLAY) returned EGL_NO_DISPLAY");
-
-            if (eglInitialize(_EglDisplay, 0, 0) != EGL_TRUE)
-                __android_log_print(ANDROID_LOG_ERROR, _LogTag, "%s", "eglInitialize() returned with an error");
-
-            const EGLint egl_attributes[] = { EGL_BLUE_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE };
-            EGLint num_configs = 0;
-            if (eglChooseConfig(_EglDisplay, egl_attributes, nullptr, 0, &num_configs) != EGL_TRUE)
-                __android_log_print(ANDROID_LOG_ERROR, _LogTag, "%s", "eglChooseConfig() returned with an error");
-            if (num_configs == 0)
-                __android_log_print(ANDROID_LOG_ERROR, _LogTag, "%s", "eglChooseConfig() returned 0 matching config");
-
-            // Get the first matching config
-            EGLConfig egl_config;
-            eglChooseConfig(_EglDisplay, egl_attributes, &egl_config, 1, &num_configs);
-            EGLint egl_format;
-            eglGetConfigAttrib(_EglDisplay, egl_config, EGL_NATIVE_VISUAL_ID, &egl_format);
-            ANativeWindow_setBuffersGeometry(app->window, 0, 0, egl_format);
-
-            const EGLint egl_context_attributes[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
-            _EglContext = eglCreateContext(_EglDisplay, egl_config, EGL_NO_CONTEXT, egl_context_attributes);
-
-            if (_EglContext == EGL_NO_CONTEXT)
-                __android_log_print(ANDROID_LOG_ERROR, _LogTag, "%s", "eglCreateContext() returned EGL_NO_CONTEXT");
-
-            _EglSurface = eglCreateWindowSurface(_EglDisplay, egl_config, app->window, NULL);
-            eglMakeCurrent(_EglDisplay, _EglSurface, _EglSurface, _EglContext);
+        if (!createEglSurface()) {
+            releaseEglSurface();
+            return -1;
         }
 
         // Setup Dear ImGui context
@@ -965,19 +981,7 @@ namespace backend {
         ImGui_ImplAndroid_Shutdown();
         ImGui::DestroyContext();
 
-        // Destroy all
-        if (_EglDisplay != EGL_NO_DISPLAY) {
-            eglMakeCurrent(_EglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-            if (_EglContext != EGL_NO_CONTEXT) { eglDestroyContext(_EglDisplay, _EglContext); }
-            if (_EglSurface != EGL_NO_SURFACE) { eglDestroySurface(_EglDisplay, _EglSurface); }
-            eglTerminate(_EglDisplay);
-        }
-
-        _EglDisplay = EGL_NO_DISPLAY;
-        _EglContext = EGL_NO_CONTEXT;
-        _EglSurface = EGL_NO_SURFACE;
-
-        if (app->window) { ANativeWindow_release(app->window); }
+        releaseEglSurface();
 
         return 0;
     }
@@ -1277,8 +1281,10 @@ extern "C" {
         // Check if this is the first time we run or not
         if (backend::initialized) {
             flog::warn("android_main called again");
-            if (!backend::doPartialInit()) { return; }
-            backend::pauseRendering = false;
+            // Without a surface the loop runs unrendered: the activity is alive
+            // and waits for this thread, and its next window tries again.
+            backend::pauseRendering = !backend::doPartialInit();
+            if (app->destroyRequested) { return; }
             gui::uiDispatcher().open();
             backend::renderLoop();
             gui::uiDispatcher().close();
@@ -1295,7 +1301,12 @@ extern "C" {
         char arg0[] = "";
         char arg1[] = "-r";
         char* dummy[] = { arg0, arg1, rootpath };
-        sdrpp_main(3, dummy);
+        const int result = sdrpp_main(3, dummy);
+        if (result != 0 && !app->destroyRequested) {
+            // The activity is alive and would wait forever for this thread, and
+            // the core is only half set up. The message gets into the crash report.
+            __android_log_assert(nullptr, backend::_LogTag, "Start-up failed with code %d", result);
+        }
     }
 
     // JNI native method: MainActivity.nativeSetSleepRenderPaused(boolean)
