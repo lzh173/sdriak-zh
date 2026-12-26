@@ -280,7 +280,8 @@ short G_calculate::G_calculate_process(Complex_num* winData, int blockInd) {  //
 	}
 	NoiseEstimation(blockInd);
 	for (int i = 0; i <= m_linc; i++) {
-		m_post_SNR[i] = min<int>((__int64)pow((((__int64)m_abs_Y[i] * m_num_mag_pow) / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i])), 2) >> m_amp_para_double, 4096 << 14);
+		// Limited before the conversion to int, which a strong bin exceeds.
+		m_post_SNR[i] = (int)min<double>(pow((((__int64)m_abs_Y[i] * m_num_mag_pow) / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i])), 2) / m_num_mag_pow, 4096 << 14);
 		post_temp = max<int>(m_post_SNR[i] - m_num_mag_pow, 0);
 		m_E_pr_SNR[i] = min<int>(max<int>((m_pr_SNR[i] >> 1) + (m_pr_SNR[i] >> 2) + (m_pr_SNR[i] >> 3) + (post_temp >> 3), m_snpramin), 4096 << m_amp_para_double);
 		if (i > 0) { m_E_pr_SNR[m_lwlen - i] = m_E_pr_SNR[i]; }  // bin 0 has no mirror         // 0.0001 * (2^24=16777216) =1678  167772
@@ -302,7 +303,7 @@ short G_calculate::G_calculate_process(Complex_num* winData, int blockInd) {  //
 		m_M[i] = ((__int64)m_G[i] * m_abs_Y[i]) >> m_amp_para_double;  // magnitude
 		winData[i].real = ((__int64)m_M[i] * m_EN_cos[i]) >> 12; 
 		winData[i].imag = ((__int64)m_M[i] * m_EN_sin[i]) >> 12;
-		m_pr_SNR[i] = min<int>(pow((__int64)m_M[i] * m_num_mag / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i]), 2), 4096 << m_amp_para_double);  // 10000
+		m_pr_SNR[i] = (int)min<double>(pow((__int64)m_M[i] * m_num_mag / (1 > m_lamda_d[i] ? 1 : m_lamda_d[i]), 2), 4096 << m_amp_para_double);  // 10000
 		if (i > 0) {  // winData[m_lwlen] is bin 0 of the next frame
 			winData[m_lwlen - i].real = winData[i].real;
 			winData[m_lwlen - i].imag = -winData[i].imag;
