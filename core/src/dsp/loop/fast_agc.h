@@ -74,9 +74,10 @@ namespace dsp::loop {
                     static_assert(dependent_false_v<T>, "Unsupported sample type");
                 }
 
-                // Update and clamp gain
-                _gain += (_setPoint - amp) * _rate;
-                if (_gain > _maxGain) { _gain = _maxGain; }
+                // Update and clamp gain. A non-finite sample leaves it alone,
+                // or every later output would be non-finite too.
+                const float gain = _gain + (_setPoint - amp) * _rate;
+                if (std::isfinite(gain)) { _gain = (gain > _maxGain) ? _maxGain : gain; }
             }
             return count;
         }

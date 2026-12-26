@@ -1,6 +1,7 @@
 #pragma once
 #include <math.h>
 #include <assert.h>
+#include <cmath>
 #include "../types.h"
 
 namespace dsp::loop {
@@ -55,7 +56,12 @@ namespace dsp::loop {
             clampFreq();
         }
 
+        // A non-finite error counts as zero. NaN passes every clamp and would
+        // stay in freq and phase for good: a clock recovery loop then stops
+        // advancing through its input and writes past its output buffer.
         inline void advance(T error) {
+            if (!std::isfinite(error)) { error = 0; }
+
             // Increment and clamp frequency
             freq += _beta * error;
             clampFreq();

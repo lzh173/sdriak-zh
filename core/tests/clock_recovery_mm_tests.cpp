@@ -1,7 +1,11 @@
 #include "test_support.h"
 
 #include <dsp/clock_recovery/mm.h>
+#include <dsp/loop/fast_agc.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -82,6 +86,38 @@ void testUnboundedConfigurationIsRejected() {
     expect(threw, "MM accepted a configuration with no finite output bound");
 }
 
+void testNonFiniteInputKeepsTheLoopAdvancing() {
+    constexpr int maxInput = 4096;
+    constexpr float canary = 123456.0f;
+    for (float bad : { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() }) {
+        dsp::clock_recovery::MM<float> recovery(4.21, 1e-6, 0.01, 0.01, 128, 8, maxInput);
+        std::vector<float> input(maxInput, 0.5f);
+        input[100] = bad;
+        std::vector<float> output((size_t)recovery.maxOutputBlock() + 2, canary);
+
+        const int poisoned = recovery.process(maxInput, input.data(), output.data());
+        expect(poisoned > 0 && poisoned <= recovery.maxOutputBlock(),
+               "MM lost its output bound after a non-finite sample");
+        expect(output[recovery.maxOutputBlock()] == canary,
+               "MM wrote beyond its output bound after a non-finite sample");
+
+        std::fill(input.begin(), input.end(), 0.5f);
+        const int count = recovery.process(maxInput, input.data(), output.data());
+        expect(count > 0 && std::all_of(output.begin(), output.begin() + count, [](float v) { return std::isfinite(v); }),
+               "MM did not recover from a non-finite sample");
+    }
+}
+
+void testAgcSurvivesNonFiniteInput() {
+    for (float bad : { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() }) {
+        dsp::loop::FastAGC<float> agc(1.0, 1e6, 0.01);
+        std::vector<float> samples(1000, 0.5f);
+        samples[10] = bad;
+        agc.process((int)samples.size(), samples.data(), samples.data());
+        expect(std::isfinite(samples.back()), "FastAGC kept a non-finite gain");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -90,5 +126,7 @@ int main() {
         testBoundTracksLoopParameters();
         testLowerFrequencyAlreadyExceedsOldCapacity();
         testUnboundedConfigurationIsRejected();
+        testNonFiniteInputKeepsTheLoopAdvancing();
+        testAgcSurvivesNonFiniteInput();
     });
 }
