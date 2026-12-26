@@ -215,8 +215,9 @@ void G_calculate::SpeechAbsenceEstm()
 	std::fill(smooth, smooth + n, 0.0);
 	for (int j = 0; j < 2 * half + 1; j++) {
 		const double weight = m_h_global[j];
-		const int* __restrict src = cosen + half - j;
-		for (int k = half; k < n; k++) smooth[k] += weight * src[k];
+		const int* __restrict src = cosen + 2 * half - j;
+		double* __restrict dst = smooth + half;
+		for (int k = 0; k < n - half; k++) dst[k] += weight * src[k];
 	}
 	for (int k = 0; k < half; k++) m_cosen_global[k] = cosen[k];
 	for (int k = half; k < n; k++) m_cosen_global[k] = (int)(smooth[k] * (1 / 16384.0)) / (half + 1);

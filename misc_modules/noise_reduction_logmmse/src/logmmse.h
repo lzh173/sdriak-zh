@@ -221,20 +221,26 @@ namespace dsp {
                     // In blocks, so that the steps find their data in the L1 cache.
                     static constexpr int BLOCK = 1024;
                     float gain[BLOCK];
-                    for (int start = 0; start < nFFT; start += BLOCK) {
-                        const int n = std::min(BLOCK, nFFT - start);
-                        volk_32fc_magnitude_32f(sig + start, spec + start, n);
-                        if (!npall(sig + start, n)) {
-                            for (int z = std::max(start, 1); z < start + n; z++) {
-                                if (sig[z] == 0) {
-                                    sig[z] = sig[z - 1];      // for some reason fft returns 0 instead if small value
-                                }
+                    for (int start = 0; start < Slen; start += BLOCK) {
+                        const int n = std::min(BLOCK, Slen - start);
+                        float* even = sig + start;
+                        float* odd = sig + Slen + start;
+                        volk_32fc_magnitude_32f(even, spec + start, n);
+                        volk_32fc_magnitude_32f(odd, spec + Slen + start, n);
+                        if (!npall(even, n) || !npall(odd, n)) {
+                            // for some reason fft returns 0 instead if small value:
+                            // take the bin below, which is in the other half
+                            for (int z = 0; z < n; z++) {
+                                if (even[z] == 0 && start + z > 0) { even[z] = odd[z - 1]; }
+                                if (odd[z] == 0) { odd[z] = even[z]; }
                             }
                         }
-                        float* prev = params->Xk_prev.data() + start;
-                        ::dsp::math::logmmseGain(n, sig + start, invNoise + start, prev, params->aa, params->ksi_min, first, gain);
-                        zeros |= !npall(prev, n);
-                        volk_32fc_32f_multiply_32fc(product + start, spec + start, gain, n);
+                        for (int bin : { start, Slen + start }) {
+                            float* prev = params->Xk_prev.data() + bin;
+                            ::dsp::math::logmmseGain(n, sig + bin, invNoise + bin, prev, params->aa, params->ksi_min, first, gain);
+                            zeros |= !npall(prev, n);
+                            volk_32fc_32f_multiply_32fc(product + bin, spec + bin, gain, n);
+                        }
                     }
                     params->have_prev = !zeros;
                     params->add_noise_history(params->sig);
