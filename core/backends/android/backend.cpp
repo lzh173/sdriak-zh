@@ -748,7 +748,7 @@ namespace backend {
         if (!eglInitialize(_EglDisplay, 0, 0)) { return eglFailed("eglInitialize"); }
 
         // Get the first matching config
-        const EGLint configAttributes[] = { EGL_BLUE_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE };
+        const EGLint configAttributes[] = { EGL_BLUE_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_RED_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE };
         EGLConfig config;
         EGLint configCount = 0;
         if (!eglChooseConfig(_EglDisplay, configAttributes, &config, 1, &configCount) || !configCount) { return eglFailed("eglChooseConfig"); }
@@ -781,17 +781,39 @@ namespace backend {
         if (app->window) { ANativeWindow_release(app->window); }
     }
 
+    static bool openSurface() {
+        if (aquireWindow() < 0) { return false; }
+        if (createEglSurface()) { return true; }
+        releaseEglSurface();
+        return false;
+    }
+
+    // First start only, before the core exists and with no handlers installed.
+    // A window can die while its surface is being created: tries again with the
+    // next one, or with the same one after a second. Fails when the activity is
+    // destroyed.
+    static bool openFirstSurface() {
+        constexpr int kAttempts = 5;
+        for (int attempt = 1; !openSurface(); attempt++) {
+            if (app->destroyRequested) { return false; }
+            // Closing silently would hide the reason; this gets into the crash report.
+            if (attempt == kAttempts) { __android_log_assert(nullptr, _LogTag, "No OpenGL ES 3 surface after %d attempts", attempt); }
+            const auto retryAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (app->window && !app->destroyRequested && std::chrono::steady_clock::now() < retryAt) {
+                int events;
+                struct android_poll_source* source = nullptr;
+                if (ALooper_pollOnce(30, nullptr, &events, (void**)&source) >= 0 && source) { source->process(app, source); }
+            }
+        }
+        return true;
+    }
+
     int init(std::string resDir) {
         flog::warn("Backend init");
         float userScaleFactor = common::configUserScaleFactor();
 
-        // Get window
-        if (aquireWindow() < 0) { return -1; }
-
-        if (!createEglSurface()) {
-            releaseEglSurface();
-            return -1;
-        }
+        // The first start has opened it already
+        if (_EglSurface == EGL_NO_SURFACE && !openSurface()) { return -1; }
 
         // Setup Dear ImGui context
         IMGUI_CHECKVERSION();
@@ -1270,10 +1292,10 @@ extern "C" {
         // Save app instance
         backend::app = app;
 
-        // Get a window before the first start-up, with no handlers installed:
+        // Get a surface before the first start-up, with no handlers installed:
         // nothing is loaded that they could save, stop or draw. If the activity
         // is destroyed first, the next android_main() is still a first run.
-        if (!backend::initialized && !backend::waitForWindow()) { return; }
+        if (!backend::initialized && !backend::openFirstSurface()) { return; }
 
         app->onAppCmd = backend::handleAppCmd;
         app->onInputEvent = backend::handleInputEvent;
