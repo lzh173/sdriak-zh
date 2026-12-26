@@ -154,6 +154,8 @@ public:
             disable();
         }
         sigpath::sinkManager.unregisterStream(name);
+        // Last: until here the AF chain and the sink may still read its output.
+        delete selectedDemod;
     }
 
     void postInit() {}
