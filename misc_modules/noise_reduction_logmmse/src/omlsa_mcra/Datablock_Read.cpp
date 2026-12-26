@@ -23,33 +23,15 @@ short Datablock_Read::Initial(int MaxDataLen) {
 
 	m_inc_move = log(m_inc) / log(2);
 
-	m_DoubDataBuffer = new short[MaxDataLen + m_wlen];
-	if (!m_DoubDataBuffer) {
-		return -52;
-	}
-	m_data_in = new short[m_wlen15];
-	if (!m_data_in) {
-		return -53;
-	}
-	m_data_storage = new short[m_wlen15];
-	if (!m_data_storage) {
-		return -54;
-	}
-	m_process_storage=new int[m_wlen15];
-	if (!m_process_storage) {
-		return -55;
-	}
-	m_data_out = new short[m_wlen15];
-	if (!m_data_out) {
-		return -57;
-	}
-	m_data_resize = new short[MaxDataLen + m_wlen];
-	if (!m_data_resize) {
-		return -58;
-	}
+	m_DoubDataBuffer.reset(new short[MaxDataLen + m_wlen]);
+	m_data_in.reset(new short[m_wlen15]);
+	m_data_storage.reset(new short[m_wlen15]);
+	m_process_storage.reset(new int[m_wlen15]);
+	m_data_out.reset(new short[m_wlen15]);
+	m_data_resize.reset(new short[MaxDataLen + m_wlen]);
 
-	memset(m_process_storage, 0, m_wlen15 * sizeof(int));
-	memset(m_DoubDataBuffer, 0, (MaxDataLen + m_wlen) * sizeof(short));
+	memset(m_process_storage.get(), 0, m_wlen15 * sizeof(int));
+	memset(m_DoubDataBuffer.get(), 0, (MaxDataLen + m_wlen) * sizeof(short));
 	m_data_rest_length = 0;
 	m_blockInd = 0;
 	short m_ierr_code = LSA.Initialize(m_wlen15); //15--49
@@ -66,7 +48,7 @@ short Datablock_Read::Data_procese(short* pInBuffer, short* pOutBuffer,int read_
 	int current_total_data = read_length + m_data_rest_length;  // total samples after prepending the carry-over
 
 	if (current_total_data < m_wlen15) {	// less than one full frame of data
-		memcpy(m_data_storage + m_data_rest_length, pInBuffer, (read_length) * sizeof(short));
+		memcpy(m_data_storage.get() + m_data_rest_length, pInBuffer, (read_length) * sizeof(short));
 
 		Out_Length = 0;
 		m_data_rest_length = current_total_data;
@@ -74,9 +56,9 @@ short Datablock_Read::Data_procese(short* pInBuffer, short* pOutBuffer,int read_
 	else {
 	// merge the data, accounting for the stored first-frame carry-over
 	// first copy in the carried-over samples
-	memcpy(m_data_resize, m_data_storage, (m_data_rest_length) * sizeof(short));
+	memcpy(m_data_resize.get(), m_data_storage.get(), (m_data_rest_length) * sizeof(short));
 	// then append the newly read samples
-	memcpy(m_data_resize + m_data_rest_length, pInBuffer, read_length * sizeof(short));
+	memcpy(m_data_resize.get() + m_data_rest_length, pInBuffer, read_length * sizeof(short));
 
  	int data_use = 0;				 // samples already consumed, counted at frame starts
 	int current_frame = ((current_total_data - m_wlen) >> m_inc_move) + 1;  // number of frames the current data can form
@@ -87,9 +69,9 @@ short Datablock_Read::Data_procese(short* pInBuffer, short* pOutBuffer,int read_
 	Out_Length = current_frame * m_inc;	  // output length of this segment
 
 	for (int k = 0; k < current_frame-1; k+=2, m_blockInd+=2){
-		memcpy(m_data_in, m_data_resize + data_use, m_wlen15 * sizeof(short)); // split into frames
-		memset(m_data_out, 0, sizeof(short)*m_wlen15);
-		m_derr_code=LSA.Denoise_process(m_data_in, m_data_out, m_blockInd);
+		memcpy(m_data_in.get(), m_data_resize.get() + data_use, m_wlen15 * sizeof(short)); // split into frames
+		memset(m_data_out.get(), 0, sizeof(short)*m_wlen15);
+		m_derr_code=LSA.Denoise_process(m_data_in.get(), m_data_out.get(), m_blockInd);
 
 		if (m_derr_code < 0) return m_derr_code;
 		// output: the two overlap-added frames
@@ -130,20 +112,9 @@ short Datablock_Read::Data_procese(short* pInBuffer, short* pOutBuffer,int read_
 		data_use += m_wlen;
 	}
 	// store the residual samples
-	memcpy(m_data_storage, m_data_resize + data_use, (m_data_rest_length) * sizeof(short));
-	memset(m_DoubDataBuffer, 0, (m_maxdata + m_wlen) * sizeof(short));
+	memcpy(m_data_storage.get(), m_data_resize.get() + data_use, (m_data_rest_length) * sizeof(short));
+	memset(m_DoubDataBuffer.get(), 0, (m_maxdata + m_wlen) * sizeof(short));
 	}
 	return 0;
-}
-
-	 
-Datablock_Read::~Datablock_Read()
-{
-	delete[] m_data_storage;
-	delete[] m_process_storage;
-	delete[] m_data_in;
-	delete[] m_data_resize;
-	delete[] m_DoubDataBuffer;
-	delete[] m_data_out;
 }
 

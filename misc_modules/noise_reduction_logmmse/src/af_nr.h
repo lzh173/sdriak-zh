@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <new>
 #include <vector>
 #include "omlsa_mcra.h"
 
@@ -47,9 +48,18 @@ namespace dsp {
 
             int rate = targetSampleRate.load(std::memory_order_relaxed);
             if (rate != appliedSampleRate) {
-                omlsa_mcra.setSampleRate(rate);
-                appliedSampleRate = rate;
                 buffer.clear();
+                try {
+                    omlsa_mcra.setSampleRate(rate);
+                }
+                catch (const std::bad_alloc&) {
+                    flog::error("Out of memory, disabling Audio NR2");
+                    failed = true;
+                    if (writeBuf != readBuf) { std::copy(readBuf, readBuf+count, writeBuf); }
+                    wrote = count;
+                    return;
+                }
+                appliedSampleRate = rate;
             }
             buffer.reserve(buffer.size() + count);
             buffer.insert(buffer.end(), readBuf, readBuf + count);

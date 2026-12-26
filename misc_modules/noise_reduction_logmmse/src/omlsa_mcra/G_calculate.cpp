@@ -46,6 +46,13 @@ std::vector<int> build_g_value_table()
 	}
 	return table;
 }
+
+// Independent of the sample rate, so all instances share it.
+const std::vector<int>& g_value_table()
+{
+	static const std::vector<int> table = build_g_value_table();
+	return table;
+}
 }
 
 G_calculate::G_calculate()
@@ -183,7 +190,7 @@ short G_calculate::Initialize(int wlen) {
 	memset(m_old_cosen, 0, sizeof(int)*m_lwlen);
 	memset(m_cosen, 0, sizeof(int)*m_lwlen);
 
-	m_G_value = build_g_value_table();
+	m_G_value = g_value_table().data();
 	return 0;
 }
 

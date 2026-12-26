@@ -1,6 +1,5 @@
 #pragma once
 #include "base4_fft.h"
-#include <vector>
 using namespace std;
 class G_calculate
 {
@@ -36,7 +35,7 @@ private:
 	int* m_plocal = nullptr, *m_pglobal = nullptr;
 
 	unsigned int* m_abs_Y = nullptr, *m_M = nullptr;
-	std::vector<int> m_G_value;
+	const int* m_G_value = nullptr;  // shared by all instances
 	int* m_lamda_d = nullptr;
 
 	void NoiseEstimation(int blockInd);
