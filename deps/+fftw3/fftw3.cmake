@@ -5,10 +5,20 @@
 # Hash sourced from https://www.fftw.org/release-notes.html — verify on first
 # successful build and pin if it diverges.
 #
+# The build tree repeats the patch step only when its command changes. With the
+# checksum in the command, an existing tree picks up a new patch.
+file(GLOB _fftw3_patches "${CMAKE_CURRENT_LIST_DIR}/*.patch")
+set(_fftw3_checksum "")
+foreach (_patch ${_fftw3_patches})
+    file(SHA256 "${_patch}" _sum)
+    string(APPEND _fftw3_checksum "${_sum}")
+endforeach ()
+string(SHA256 _fftw3_checksum "${_fftw3_checksum}")
+
 add_cmake_project(fftw3
     URL https://www.fftw.org/fftw-3.3.10.tar.gz
     URL_HASH SHA256=56c932549852cddcfafdab3820b0200c7742675be92179e59e6215b340e26467
-    PATCH_COMMAND ${CMAKE_COMMAND} -DSRC=<SOURCE_DIR> -P ${CMAKE_CURRENT_LIST_DIR}/patch_fftw3.cmake
+    PATCH_COMMAND ${CMAKE_COMMAND} -DSRC=<SOURCE_DIR> -DPATCHES=${_fftw3_checksum} -P ${CMAKE_CURRENT_LIST_DIR}/patch_fftw3.cmake
     CMAKE_ARGS
         -DENABLE_FLOAT=ON
         -DENABLE_SIMD=ON
